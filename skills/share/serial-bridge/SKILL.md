@@ -25,6 +25,8 @@ Windows COMx ──pyserial──► TCP ──► PTY ──► /run/hplc/seria
 | `scripts/` | `serial_bridge.py` | 单文件双端泵：`windows` 端持 COM，`wsl` 端建 PTY 与软链 |
 | `scripts/` | `verify_bridge.py` | 通道验证客户端，`ok=true` 时退出码 0 |
 | `tests/` | `test_serial.py` / `test_serial_bridge.py` | 纯 WSL 可跑，不依赖 Windows |
+| `contract/` | `contract.json`（机器真相）、`README.md`（人读摘要）、`check_contract.py` | 串口代理 v1 契约：端点/错误码/状态机/权限矩阵，改契约先改 json 再跑校验 |
+| `tests/` | `test_contract.py` | 校验器自身的用例，证明坏契约会被拒 |
 
 > 目录里**不许再有叫 `serial.py` 的文件**：Windows 用 `pythonw 脚本` 跑 `serial_bridge.py` 时
 > 脚本目录排在 `sys.path` 最前，`import serial` 会解析到同目录同名文件，pyserial 拿不到，
