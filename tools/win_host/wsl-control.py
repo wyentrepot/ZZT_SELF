@@ -125,6 +125,28 @@ def deep_merge(default: dict, override: dict) -> dict:
     return out
 
 
+# 2026-12-01 桥脚本从 tools/serial_bridge/ 搬进 skills/share/serial-bridge/scripts/。
+# 老的 settings.json 里还留着旧相对路径，按键纠正到新布局：改配置要写 C:\Users\*\，
+# 那台机器有 DLP 透明加密，不必为一行路径动它。
+LEGACY_BRIDGE_SCRIPTS = {
+    "tools/serial_bridge/serial_bridge.py":
+        "skills/share/serial-bridge/scripts/serial_bridge.py",
+}
+
+
+def migrate_legacy_paths(settings: dict) -> list:
+    """把老配置里的路径纠正到新布局，返回 [{'key','from','to'}] 便于测试与排查。"""
+    bridge = settings.get("bridge")
+    if not isinstance(bridge, dict):
+        return []
+    cur = str(bridge.get("script_rel") or "").strip()
+    new = LEGACY_BRIDGE_SCRIPTS.get(cur)
+    if not new:
+        return []
+    bridge["script_rel"] = new
+    return [{"key": "bridge.script_rel", "from": cur, "to": new}]
+
+
 def load_settings(path: str = SETTINGS_PATH) -> dict:
     data = {}
     try:
@@ -135,6 +157,7 @@ def load_settings(path: str = SETTINGS_PATH) -> dict:
     except (OSError, ValueError):
         data = {}
     settings = deep_merge(DEFAULT_SETTINGS, data)
+    migrate_legacy_paths(settings)
     if not os.path.exists(path):
         try:
             atomic_write_json(path, settings)

@@ -186,6 +186,22 @@ class TestSettingsAndToken(unittest.TestCase):
             again = AgentForTest(agent.settings, FakeHost(), Path(tmp))
             self.assertEqual(agent.token, again.token)
 
+    def test_legacy_bridge_script_path_migrated(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            path.write_text(json.dumps({"bridge": {
+                "script_rel": "tools/serial_bridge/serial_bridge.py"}}), encoding="utf-8")
+            settings = wc.load_settings(str(path))
+            self.assertEqual(settings["bridge"]["script_rel"],
+                             "skills/share/serial-bridge/scripts/serial_bridge.py")
+
+    def test_default_bridge_script_path_untouched(self):
+        merged = wc.deep_merge(wc.DEFAULT_SETTINGS, {})
+        self.assertEqual(wc.migrate_legacy_paths(merged), [])
+        self.assertEqual(merged["bridge"]["script_rel"],
+                         "skills/share/serial-bridge/scripts/serial_bridge.py")
+
     def test_loopback_classification(self):
         self.assertTrue(wc._is_loopback("127.0.0.1"))
         self.assertTrue(wc._is_loopback("127.0.1.1"))
@@ -303,6 +319,59 @@ class TestPortsAndServices(unittest.TestCase):
             self.assertTrue(any("schtasks" in j and "/End" in j for j in joined))
             self.assertTrue(any("schtasks" in j and "/Run" in j for j in joined))
 
+    def test_workbench_start_uses_systemctl(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            agent, host = make_agent(Path(tmp))
+            out = agent.service_start("workbench")
+            self.assertEqual(out["action"], "start")
+            self.assertEqual(out["unit"], "zzt-workbench.service")
+            cmds = [" ".join(r) for r in host.runs]
+            self.assertTrue(any("systemctl start zzt-workbench.service" in c for c in cmds), cmds)
+
+    def test_workbench_stop_confirms_port_down(self):
+        """停止要等探活失败才算成功——否则只是把进程杀了、systemd 又拉起。"""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            agent, host = make_agent(Path(tmp))
+            real_run = host.run
+
+            def run(args, timeout=8.0):
+                result = real_run(args, timeout)
+                if any("systemctl stop" in str(a) for a in args):
+                    host.http.pop("8790/api/health", None)
+                return result
+
+            host.run = run
+            out = agent.service_stop("workbench")
+            self.assertEqual(out["action"], "stop")
+            self.assertFalse(out["status"]["reachable"])
+
+    def test_workbench_stop_timeout_when_still_alive(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            agent, host = make_agent(Path(tmp))
+            agent.settings["workbench"]["start_timeout_seconds"] = 1
+            # systemctl 返回成功，但 8790 仍响应（被别的路径拉起）
+            with self.assertRaises(wc.HostError) as ctx:
+                agent.service_stop("workbench")
+            self.assertEqual(ctx.exception.code, "WORKBENCH_STOP_TIMEOUT")
+
+    def test_workbench_systemctl_failure_surfaces(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            agent, host = make_agent(Path(tmp))
+            def run(args, timeout=8.0):
+                host.runs.append(list(args))
+                return 1, "Unit not found"
+
+            host.run = run
+            with self.assertRaises(wc.HostError) as ctx:
+                agent.service_start("workbench")
+            self.assertEqual(ctx.exception.code, "WORKBENCH_SYSTEMCTL_FAILED")
+            joined = [" ".join(r) for r in host.runs]
+            self.assertTrue(any("systemctl start zzt-workbench.service" in j for j in joined), joined)
+
 
 class TestPortConfigCrud(unittest.TestCase):
     """端口映射增改（create/update/batch/coms）——配置结构化写回 + 按需重启。"""
@@ -346,12 +415,77 @@ class TestPortConfigCrud(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             agent, _ = make_agent(Path(tmp))
-            with self.assertRaises(wc.HostError) as ctx:
-                agent.create_port({"id": "9bad", "windows_com": "COM27"}, restart=False)
-            self.assertEqual(ctx.exception.code, "VALIDATION")
+            # 2026-11-30 起 id 允许以数字开头（id 缺省取 COM 名时 COM9 -> "COM9"），
+            # 只拒绝会破坏路径/JSON 语义的字符。
+            for bad in ("9/ bad", "a b", "id:"):
+                with self.assertRaises(wc.HostError) as ctx:
+                    agent.create_port({"id": bad, "windows_com": "COM27"}, restart=False)
+                self.assertEqual(ctx.exception.code, "VALIDATION", bad)
             with self.assertRaises(wc.HostError) as ctx:
                 agent.create_port({"id": "demo", "windows_com": "LPT1"}, restart=False)
             self.assertEqual(ctx.exception.code, "VALIDATION")
+
+    def test_create_defaults_id_from_com(self):
+        """接管的最小形式：只给 COM，id 就是 COM 名，路径可预测。"""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            agent, host = make_agent(Path(tmp))
+            result = agent.create_port({"windows_com": "com9"}, restart=False)
+            item = result["created"]
+            self.assertEqual(item["id"], "COM9")
+            self.assertEqual(item["windows_com"], "COM9")
+            self.assertEqual(item["baudrate"], 115200)   # 默认一套参数
+            self.assertEqual(item["parity"], "N")
+            self.assertEqual(agent._link_for("COM9"), "/run/hplc/serial/COM9")
+
+    def test_create_accepts_rate_alias(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            agent, _ = make_agent(Path(tmp))
+            result = agent.create_port({"com": "COM9", "baudrate": 9600}, restart=False)
+            self.assertEqual(result["created"]["baudrate"], 9600)
+
+    def test_set_baud_hot_rewrites_config_without_restart(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            agent, host = make_agent(Path(tmp))
+            calls = []
+            agent._wsl_set_baud = lambda link, rate: (calls.append((link, rate)) or (True, "termios"))
+            result = agent.set_port_baud("cco-main", 19200)
+            self.assertEqual(calls, [("/run/hplc/serial/cco-main", 19200)])
+            self.assertEqual(result["applied"], "termios")
+            self.assertFalse(result["restarted"])
+            cfg = json.loads(host.files[agent.bridge_config()])
+            saved = [p for p in cfg["ports"] if p["id"] == "cco-main"][0]
+            self.assertEqual(saved["baudrate"], 19200)
+
+    def test_set_baud_no_change_skips_apply(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            agent, _ = make_agent(Path(tmp))
+            calls = []
+            agent._wsl_set_baud = lambda link, rate: (calls.append(rate) or (True, "termios"))
+            result = agent.set_port_baud("cco-main", 115200)   # 已是 115200
+            self.assertFalse(result["changed"])
+            self.assertEqual(calls, [])
+
+    def test_set_baud_failure_leaves_config_untouched(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            agent, host = make_agent(Path(tmp))
+            before = host.files[agent.bridge_config()]
+            agent._wsl_set_baud = lambda link, rate: (False, "PTY 不存在")
+            result = agent.set_port_baud("cco-main", 19200)
+            self.assertEqual(result["applied"], "none")
+            self.assertEqual(host.files[agent.bridge_config()], before)
+
+    def test_set_baud_unknown_port(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            agent, _ = make_agent(Path(tmp))
+            with self.assertRaises(wc.HostError) as ctx:
+                agent.set_port_baud("nope", 9600)
+            self.assertEqual(ctx.exception.code, "PORT_NOT_FOUND")
 
     def test_update_label_only_skips_restart(self):
         import tempfile
