@@ -76,6 +76,7 @@ DEFAULT_SETTINGS = {
     "bridge": {
         "script_rel": "skills/share/serial-bridge/scripts/serial_bridge.py",
         "ctl_rel": "skills/share/serial-bridge/scripts/serial_ctl.py",
+        "contract_rel": "skills/share/serial-bridge/contract/contract.html",
         "supervisor": "serial_ctl",
         "config_rel": "config/serial_bridge.json",
         "status_unc": r"\\wsl.localhost\{distro}\run\hplc\serial\status.json",
@@ -451,6 +452,20 @@ class HostError(Exception):
         self.detail = detail or {}
 
 
+_OWNER_TO_STATE = {
+    "serial-bridge": "streaming",
+    "fc-diag": "busy",
+    "free": "idle",
+    "absent": "absent",
+    "disabled": "idle",
+}
+
+
+def _owner_to_state(owner: str) -> str:
+    """老双端桥不回 state，用归属推一个等价状态，面板不至于空着。"""
+    return _OWNER_TO_STATE.get(owner, "idle")
+
+
 class HostAgent:
     def __init__(self, settings: dict, host: WindowsHost | None = None,
                  token_path: str = TOKEN_PATH, audit_path: str = AUDIT_PATH,
@@ -750,6 +765,11 @@ class HostAgent:
                 },
                 "link": runtime.get("link") or ("%s/%s" % (link_dir, pid)),
                 "pts": runtime.get("pts"),
+                # 新模型的状态机字段（serial_ctl 写入；老双端桥没有，回落到 owner）
+                "state": runtime.get("state") or _owner_to_state(owner),
+                "last_error_code": runtime.get("last_error_code") or "",
+                "last_error": runtime.get("last_error") or "",
+                "retry_at": runtime.get("retry_at") or "",
             })
         for entry in out:
             entry["conflict"] = bool(
@@ -1969,6 +1989,9 @@ class ControlHandler(BaseHTTPRequestHandler):
             if path in ("/", "/index.html", "/dashboard"):
                 self._serve_dashboard()
                 return
+            if path in ("/contract", "/contract/", "/contract.html"):
+                self._serve_contract()
+                return
             if path == "/favicon.ico":
                 self.send_response(204)
                 self._cors()
@@ -2060,6 +2083,25 @@ class ControlHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             logging.exception("处理异常 %s %s", method, path)
             self._err(500, HostError("INTERNAL", "服务内部异常：%s" % exc))
+
+    def _serve_contract(self):
+        """串口代理契约页：直接读 WSL 仓库里的 contract.html，不另存副本。"""
+        cfg = self.agent.settings["bridge"]
+        rel = cfg.get("contract_rel") or "skills/share/serial-bridge/contract/contract.html"
+        unc = self.agent._wsl_unc() + "\\" + rel.replace("/", "\\")
+        html = self.agent.host.read_text(unc)
+        if html is None:
+            self._err(404, HostError("CONTRACT_NOT_FOUND",
+                                     "读不到契约页：%s" % unc,
+                                     {"hint": "确认仓库存在该文件且 \\wsl.localhost 可访问"}))
+            return
+        body = html.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
 
     def _serve_dashboard(self):
         page_path = os.path.join(SCRIPT_DIR, "dashboard.html")

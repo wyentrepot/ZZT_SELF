@@ -716,6 +716,31 @@ class TestSupervisorMode(unittest.TestCase):
                 wc.agent_dispatch = original
 
 
+class TestContractPage(unittest.TestCase):
+    def test_contract_html_read_from_repo(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            agent, host = make_agent(Path(tmp))
+            rel = agent.settings["bridge"]["contract_rel"]
+            host.files[agent._wsl_unc() + "\\" + rel.replace("/", "\\")] = "<html>契约</html>"
+            self.assertIn("contract.html", rel)
+            path = agent._wsl_unc() + "\\" + rel.replace("/", "\\")
+            self.assertEqual(host.read_text(path), "<html>契约</html>")
+
+    def test_ports_view_carries_state(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            agent, host = make_agent(Path(tmp), status_ports={
+                "cco-main": {"id": "cco-main", "windows_com": "COM12", "client_connected": True,
+                             "state": "blocked", "last_error_code": "COM_BLOCKED",
+                             "last_error": "人工释放", "link": "/run/hplc/serial/cco-main"},
+            })
+            ports = {p["id"]: p for p in agent.ports_view(agent.status(fresh=True))}
+            self.assertEqual(ports["cco-main"]["state"], "blocked")
+            self.assertEqual(ports["cco-main"]["last_error_code"], "COM_BLOCKED")
+            self.assertIn("state", ports["sta-main"])
+
+
 class TestDoctorAndLogs(unittest.TestCase):
     def test_doctor_flags_missing_com(self):
         import tempfile
@@ -781,6 +806,36 @@ class TestHTTP(unittest.TestCase):
                 return resp.status, json.loads(resp.read().decode())
         except urllib.error.HTTPError as exc:
             return exc.code, json.loads(exc.read().decode())
+
+    def call_raw(self, path):
+        url = "http://127.0.0.1:%d%s" % (self.port, path)
+        try:
+            with urllib.request.urlopen(url, timeout=5) as resp:
+                return resp.status, resp.headers.get("Content-Type", ""), resp.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.headers.get("Content-Type", ""), exc.read()
+
+    def test_contract_page_served_without_token(self):
+        rel = self.agent.settings["bridge"]["contract_rel"]
+        unc = self.agent._wsl_unc() + "\\" + rel.replace("/", "\\")
+        self.host.files[unc] = "<html><body>契约页</body></html>"
+        code, ctype, body = self.call_raw("/contract")
+        self.assertEqual(code, 200)
+        self.assertIn("text/html", ctype)
+        self.assertIn("契约页".encode("utf-8"), body)
+
+    def test_contract_page_missing_reports_404(self):
+        rel = self.agent.settings["bridge"]["contract_rel"]
+        unc = self.agent._wsl_unc() + "\\" + rel.replace("/", "\\")
+        self.host.files.pop(unc, None)
+        code, _ctype, body = self.call_raw("/contract")
+        self.assertEqual(code, 404)
+        self.assertIn(b"CONTRACT_NOT_FOUND", body)
+
+    def test_agent_endpoints_unavailable_without_module(self):
+        code, payload = self.call("/api/v1/agent/ports", token=self.agent.token)
+        self.assertEqual(code, 503)
+        self.assertEqual(payload["error"]["code"], "AGENT_UNAVAILABLE")
 
     def test_health_no_auth(self):
         code, payload = self.call("/health")

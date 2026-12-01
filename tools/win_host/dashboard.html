@@ -79,6 +79,7 @@
   <button id="btnRefresh">刷新</button>
   <button id="btnDoctor" class="primary">自检</button>
   <button id="btnToken" title="设置访问令牌">令牌</button>
+  <a href="/contract" target="_blank" style="color:var(--info);font-size:12.5px;text-decoration:none">契约</a>
 </header>
 
 <main>
@@ -90,12 +91,12 @@
     <h2 class="section-bar">串口 / 端口映射
       <span class="muted" id="portsHint" style="font-weight:400;font-size:12px;flex:1"></span>
       <button id="btnTakeAll">一键接管</button>
-      <button id="btnReleaseAll" class="danger">一键释放</button>
+      <button id="btnReleaseAll" class="danger">一键释放（全部禁用）</button>
       <button id="btnAddPort" class="primary">＋ 添加串口</button>
     </h2>
     <table>
       <thead><tr>
-        <th>端口</th><th>COM</th><th>设备</th><th>归属</th><th>数据/控制</th><th>波特率</th><th>操作</th>
+        <th>端口</th><th>COM</th><th>设备</th><th>状态</th><th>归属</th><th>数据/控制</th><th>波特率</th><th>操作</th>
       </tr></thead>
       <tbody id="ports"></tbody>
     </table>
@@ -308,21 +309,35 @@ function renderPorts(d){
       'disabled': tag('','已禁用'),
     }[p.owner] || tag('', p.owner);
     const ch = `${p.bridge.client_connected ? '✓' : '—'} / ${p.bridge.control_connected ? '✓' : '—'}`;
+    const stateTag = {
+      streaming: tag('ok', '已连接'),
+      opening: tag('info', '打开中'),
+      blocked: tag('warn', '已禁用'),
+      absent: tag('warn', '口不存在'),
+      busy: tag('bad', '被占用'),
+      error: tag('bad', '错误'),
+      agent_down: tag('bad', '代理离线'),
+      closing: tag('info', '关闭中'),
+      idle: tag('', '空闲'),
+    }[p.state] || tag('', p.state || '—');
+    const stateCell = stateTag +
+      (p.last_error_code ? `<br><span class="muted" style="font-size:11px" title="${esc(p.last_error || '')}">${esc(p.last_error_code)}</span>` : '');
     const op = (p.owner === 'fc-diag' ? `<button data-diag-com>换口</button>` : '') +
       `<button data-port-edit="${esc(p.id)}">编辑</button>` +
       (p.enabled
-        ? `<button data-port="${esc(p.id)}" data-act="disable" class="danger">释放</button>`
-        : `<button data-port="${esc(p.id)}" data-act="enable">接管</button>`);
+        ? `<button data-port="${esc(p.id)}" data-act="disable" class="danger">释放并禁用</button>`
+        : `<button data-port="${esc(p.id)}" data-act="enable">允许接管</button>`);
     return `<tr class="${cls}">
       <td>${esc(p.id)}${p.label ? `<br><span class="muted" style="font-size:11px">${esc(p.label)}</span>` : ''}</td>
       <td>${esc(p.com || '—')}</td>
       <td class="muted" style="max-width:260px;overflow:hidden;text-overflow:ellipsis">${esc(p.device || '—')}</td>
+      <td>${stateCell}</td>
       <td>${ownerTag}${p.conflict ? ' ' + tag('bad','冲突') : ''}</td>
       <td>${ch}</td>
       <td>${esc(p.rate || '')} ${esc(p.parity || '')}</td>
       <td>${op}</td>
     </tr>`;
-  }).join('') || '<tr><td colspan="7" class="muted">无映射</td></tr>';
+  }).join('') || '<tr><td colspan="8" class="muted">无映射</td></tr>';
   $('ports').querySelectorAll('button[data-port]').forEach(btn => {
     btn.onclick = () => portAction(btn.dataset.port, btn.dataset.act, btn);
   });

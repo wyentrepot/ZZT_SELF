@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>串口代理契约 v1</title>
+<style>
+  :root{--bg:#0f1115;--card:#171a21;--line:#2a2f3a;--ink:#e6e8ee;--ink2:#9aa3b2;--ok:#39b46a;--warn:#d9a441;--bad:#d9534f;--info:#4a90d9}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+  .wrap{max-width:1080px;margin:0 auto;padding:28px 20px 60px}
+  h1{font-size:22px;margin:0 0 6px}
+  h2{font-size:16px;margin:30px 0 10px;padding-bottom:6px;border-bottom:1px solid var(--line)}
+  .sub{color:var(--ink2);font-size:13px;margin-bottom:18px}
+  table{border-collapse:collapse;width:100%;margin:8px 0 4px;font-size:13px}
+  th,td{border:1px solid var(--line);padding:7px 9px;text-align:left;vertical-align:top}
+  th{background:var(--card);font-weight:600}
+  code{background:#1e222b;padding:1px 5px;border-radius:4px;font-size:12px}
+  pre{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px;overflow:auto;font-size:12px;line-height:1.5}
+  .ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.info{color:var(--info)}
+  ul{margin:8px 0 8px 20px;padding:0}
+  .tag{display:inline-block;padding:1px 7px;border-radius:10px;font-size:11px;border:1px solid var(--line)}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin:10px 0}
+  a{color:var(--info)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>串口代理契约 <span class="tag">v1</span></h1>
+  <div class="sub">Windows 8766 串口代理 ↔ WSL serial_ctl。机器可读的真相是
+    <code>skills/share/serial-bridge/contract/contract.json</code>，本页是它的摘要。</div>
+
+  <div class="card">
+    <b>怎么改</b>：先改 <code>contract.json</code>，再跑
+    <code>python3 skills/share/serial-bridge/contract/check_contract.py</code>（退出码 0 才算过），
+    最后同步本页。校验器会拒绝：<code>open</code> 不声明 <code>COM_BLOCKED</code>、给 WSL 开放
+    <code>block/unblock</code>、状态文件改成可删字段。
+  </div>
+
+  <h2>一、谁调用谁</h2>
+  <table>
+    <tr><th>角色</th><th>能做什么</th><th>不能做什么</th></tr>
+    <tr><td>WSL <code>serial_ctl.py</code></td><td>读端口表、开/关 handle、改速率、读禁用表</td>
+        <td>禁/解禁（接口层面 403）</td></tr>
+    <tr><td>人工（8766 面板，回环）</td><td>读全部、关 handle、禁/解禁</td><td>直接替 WSL 开端口</td></tr>
+    <tr><td>Windows 其他工具</td><td>—</td><td>一切</td></tr>
+  </table>
+  <p class="sub">WSL 来源是宿主 IP（NAT 网段），不是回环，所以 <code>block/unblock</code> 对它天然是 403。</p>
+
+  <h2>二、端点</h2>
+  <table>
+    <tr><th>方法</th><th>路径</th><th>调用方</th><th>作用</th></tr>
+    <tr><td>GET</td><td><code>/api/v1/agent/ports</code></td><td>WSL、面板</td><td>端口全量：存在/占用/禁用</td></tr>
+    <tr><td>POST</td><td><code>/api/v1/agent/open</code></td><td>WSL</td><td>开一个 COM，返回 handle</td></tr>
+    <tr><td>POST</td><td><code>/api/v1/agent/handles/{h}/close</code></td><td>WSL、面板</td><td>关 handle（幂等）</td></tr>
+    <tr><td>POST</td><td><code>/api/v1/agent/handles/{h}/baud</code></td><td>WSL</td><td>只重开该口换速率</td></tr>
+    <tr><td>GET</td><td><code>/api/v1/agent/handles</code></td><td>面板</td><td>当前持有表</td></tr>
+    <tr><td>POST</td><td><code>/api/v1/agent/block</code></td><td>面板（回环）</td><td>禁用 + 关 COM</td></tr>
+    <tr><td>POST</td><td><code>/api/v1/agent/unblock</code></td><td>面板（回环）</td><td>解禁</td></tr>
+    <tr><td>GET</td><td><code>/api/v1/agent/blocked</code></td><td>面板</td><td>禁用表</td></tr>
+  </table>
+
+  <h2>三、错误码</h2>
+  <table>
+    <tr><th>code</th><th>HTTP</th><th>含义</th><th>WSL 的动作</th></tr>
+    <tr><td><code>COM_BLOCKED</code></td><td>409</td><td class="warn">在禁用表</td><td>拆会话，等轮询解除</td></tr>
+    <tr><td><code>COM_ABSENT</code></td><td>404</td><td>系统没这个 COM</td><td>1s→5s 退避</td></tr>
+    <tr><td><code>COM_BUSY</code></td><td>409</td><td>被别的 handle 或进程占</td><td>2s 重试</td></tr>
+    <tr><td><code>BAD_PARAMS</code></td><td>400</td><td>参数非法</td><td>停止重试，上报</td></tr>
+    <tr><td><code>HANDLE_INVALID</code></td><td>404</td><td>handle 不存在</td><td>close 当成功</td></tr>
+    <tr><td><code>FORBIDDEN</code></td><td>403</td><td>非回环调 block/unblock</td><td>终止，记告警</td></tr>
+    <tr><td><code>CONTRACT_VERSION_MISMATCH</code></td><td>409</td><td>版本不一致</td><td>停止开新口</td></tr>
+    <tr><td><code>AGENT_DOWN</code></td><td class="muted">—</td><td>WSL 判定 8766 不可达</td><td>保留 PTY，1s→5s 退避</td></tr>
+    <tr><td><code>DATA_CHANNEL_TIMEOUT</code></td><td class="muted">—</td><td>open 成功但没回连数据口</td><td>关 handle，按 AGENT_DOWN 退避</td></tr>
+  </table>
+
+  <h2>四、端口状态机</h2>
+<pre>idle ──want_open──▶ opening ──open_ok──▶ streaming ──want_close──▶ closing ──▶ idle
+  ▲                    │                    │
+  │                    ├─ COM_BLOCKED ──▶ blocked ──blocked_cleared──┐
+  │                    ├─ COM_ABSENT  ──▶ absent  ──port_present─────┤
+  │                    ├─ COM_BUSY    ──▶ busy    ──retry_due─▶ opening
+  │                    ├─ 其他错误    ──▶ error   ──manual_retry─────┤
+  │                    └─ agent 不可达 ─▶ agent_down ──agent_back────┘
+  └────────────── socket_lost ◀─────── streaming</pre>
+  <p class="sub">退避：ABSENT 1s→5s 指数、BUSY 定长 2s、AGENT_DOWN 1s→5s、
+    BLOCKED 不重试（等轮询消失）、BAD_PARAMS 不重试（要人改配置）。</p>
+
+  <h2>五、红线</h2>
+  <ul>
+    <li>禁用优先级最高：配置 <code>enabled=true</code> 也压不过 <code>blocked.json</code>。</li>
+    <li>先落盘禁用再关 COM，反过来会有 1s 内被抢回的窗口。</li>
+    <li>WSL 每次 open 前必须查 <code>ports</code>，不许凭本地缓存判断。</li>
+    <li>一个 COM 只有一个 handle，不抢占、不租约。</li>
+    <li>PTY 侧校验位恒为 <code>N</code>，真实校验位固定在 Windows 侧配置。</li>
+    <li>拆除顺序：关数据 socket → 销毁 PTY → 删软链；close 幂等。</li>
+    <li>状态文件只追加字段，旧字段不删（工作台还在读）。</li>
+  </ul>
+
+  <h2>六、落地情况</h2>
+  <table>
+    <tr><th>组件</th><th>位置</th><th>状态</th></tr>
+    <tr><td>契约 JSON + 校验器</td><td><code>contract/contract.json</code></td><td class="ok">已上线</td></tr>
+    <tr><td>WSL supervisor</td><td><code>scripts/serial_ctl.py</code></td><td class="ok">已上线</td></tr>
+    <tr><td>Windows 代理</td><td><code>agent/serial_agent_win.py</code></td><td class="ok">已上线（8766 内）</td></tr>
+    <tr><td>老双端桥（回滚）</td><td><code>scripts/serial_bridge.py</code></td><td class="ok">保留</td></tr>
+  </table>
+  <p class="sub">回滚：8766 设置 <code>bridge.supervisor=serial_bridge</code> 后重启宿主，
+    再用 <code>serial_bridge.py wsl start</code> 起老 supervisor。</p>
+</div>
+</body>
+</html>
