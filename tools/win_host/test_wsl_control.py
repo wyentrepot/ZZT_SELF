@@ -642,6 +642,28 @@ class TestSupervisorMode(unittest.TestCase):
             finally:
                 wc.agent_dispatch = original
 
+    def test_disable_blocks_even_without_restart(self):
+        """restart:false 只是不重启，禁用表必须照写，否则 WSL 能抢回去。"""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            agent, _host = make_agent(Path(tmp), supervisor="serial_ctl")
+            calls = []
+
+            class FakeAgentModule:
+                @staticmethod
+                def dispatch(serial_agent, method, path, body, client):
+                    calls.append(path)
+                    return 200, {"contract_version": 1}
+
+            original = wc.agent_dispatch
+            try:
+                wc.agent_dispatch = FakeAgentModule.dispatch
+                agent.serial_agent = object()
+                agent.set_port_enabled("cco-main", False, restart=False)
+                self.assertEqual(calls, ["/api/v1/agent/block"])
+            finally:
+                wc.agent_dispatch = original
+
     def test_enable_port_unblocks_com(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:

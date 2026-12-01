@@ -1266,10 +1266,11 @@ class HostAgent:
                 chain = self._restart_bridge_chain()
                 # 老模型的重启链返回起桥结果（没有 restarted 键），跑了就算重启过
                 result["restarted"] = bool(chain.get("restarted", True))
-                if self._supervisor_mode() == "serial_ctl":
-                    # 释放并禁用 = 写禁用表（人工否决）；允许接管 = 解禁
-                    result["blocked"] = self._sync_blocked_state(
-                        target[0].get("windows_com"), bool(enabled), port_id)
+            if self._supervisor_mode() == "serial_ctl":
+                # 释放并禁用 = 写禁用表（人工否决），与是否重启无关：
+                # 只改 enabled 的话，WSL 拿配置一改就能把这个口抢回去。
+                result["blocked"] = self._sync_blocked_state(
+                    target[0].get("windows_com"), bool(enabled), port_id)
             self.invalidate()
             result["status"] = self.bridge_status()
             return result
