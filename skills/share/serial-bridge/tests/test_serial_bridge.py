@@ -1,4 +1,4 @@
-"""Tests for tools/serial_bridge/serial_bridge.py (config + WSL PTY pump)."""
+"""Tests for skills/share/serial-bridge/scripts/serial_bridge.py (config + WSL PTY pump)."""
 from __future__ import annotations
 
 import importlib.util
@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-MODULE_PATH = Path(__file__).with_name("serial_bridge.py")
+MODULE_PATH = Path(__file__).resolve().parent.parent / "scripts" / "serial_bridge.py"
 
 
 def _read_line(sock: socket.socket) -> str:

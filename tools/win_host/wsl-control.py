@@ -66,7 +66,7 @@ DEFAULT_SETTINGS = {
         "repo": "/01-workfile-ai/01-zzt/ZZT_SELF",
     },
     "bridge": {
-        "script_rel": "tools/serial_bridge/serial_bridge.py",
+        "script_rel": "skills/share/serial-bridge/scripts/serial_bridge.py",
         "config_rel": "config/serial_bridge.json",
         "status_unc": r"\\wsl.localhost\{distro}\run\hplc\serial\status.json",
         "pid_file": "%USERPROFILE%\\.serial-bridge\\bridge.pid",
@@ -449,6 +449,18 @@ class HostAgent:
         distro = self.settings["wsl"]["distro"]
         repo = self.settings["wsl"]["repo"].strip("/").replace("/", "\\")
         return "\\\\wsl.localhost\\%s\\%s" % (distro, repo)
+
+    def _bridge_cmd(self, action: str) -> list:
+        """在 WSL 里跑桥脚本的 wsl.exe 命令行。
+
+        脚本与配置的相对路径取自 settings.bridge（script_rel/config_rel），
+        不在这里写死——桥搬进 skills/share/serial-bridge/ 后只改设置一处。
+        """
+        cfg = self.settings["bridge"]
+        inner = "cd %s && python3 %s %s --config %s" % (
+            self.settings["wsl"]["repo"], cfg["script_rel"], action, cfg["config_rel"])
+        return ["wsl.exe", "-d", self.settings["wsl"]["distro"], "-u", "root", "-e",
+                "bash", "-lc", inner]
 
     def bridge_script(self) -> str:
         return self._wsl_unc() + "\\" + self.settings["bridge"]["script_rel"].replace("/", "\\")
@@ -847,10 +859,7 @@ class HostAgent:
                 raise HostError("BRIDGE_SCRIPT_MISSING", "桥脚本不可读：%s" % script,
                                 {"path": script})
             # 确保 WSL supervisor 在跑（失败不阻塞，Windows 桥会每秒重连）
-            self.host.run(["wsl.exe", "-d", self.settings["wsl"]["distro"], "-u", "root", "-e",
-                           "bash", "-lc",
-                           "cd %s && python3 tools/serial_bridge/serial_bridge.py wsl start --config config/serial_bridge.json"
-                           % self.settings["wsl"]["repo"]], timeout=20)
+            self.host.run(self._bridge_cmd("wsl start"), timeout=20)
             new_pid = self.host.spawn(
                 [python, script, "--log", self.bridge_log(), "windows", "--config", self.bridge_config()],
                 cwd=HOME, env=os.environ.copy(), log_path=None)
@@ -905,10 +914,7 @@ class HostAgent:
 
     def _wsl_bridge(self, action: str) -> None:
         """在 WSL 侧启停串口桥 supervisor（stop 会断开 PTY 上已有的应用会话）。"""
-        self.host.run(["wsl.exe", "-d", self.settings["wsl"]["distro"], "-u", "root", "-e",
-                       "bash", "-lc",
-                       "cd %s && python3 tools/serial_bridge/serial_bridge.py wsl %s --config config/serial_bridge.json"
-                       % (self.settings["wsl"]["repo"], action)], timeout=25)
+        self.host.run(self._bridge_cmd("wsl %s" % action), timeout=25)
 
     def _windows_python(self) -> str | None:
         if not self.host.is_windows:

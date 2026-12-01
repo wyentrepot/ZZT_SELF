@@ -74,7 +74,7 @@ def _default_bridge_config_path() -> Path:
 
 
 def _load_bridge_config(path: Path) -> tuple[dict[str, Any] | None, str]:
-    """轻量读取；桥的完整校验在 tools/serial_bridge/serial_bridge.py。"""
+    """轻量读取；桥的完整校验在 skills/share/serial-bridge/scripts/serial_bridge.py。"""
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -362,7 +362,7 @@ def _port_status(port: dict[str, Any], config: dict[str, Any],
     if not port.get("enabled", True):
         errors.append("端口在桥配置中已禁用")
     if not supervisor_running:
-        errors.append("wsl_bridge 未运行（python3 tools/serial_bridge/serial_bridge.py wsl start）")
+        errors.append("wsl_bridge 未运行（python3 skills/share/serial-bridge/scripts/serial_bridge.py wsl start）")
     if not link_exists or not is_char:
         errors.append("桥接软链不存在或目标不是字符设备")
     if supervisor_running and not client_connected:
