@@ -83,7 +83,10 @@ Windows 侧**不留副本**：8766 直接用 `\\wsl.localhost\Ubuntu-22.04\` 走
 所以改桥只改仓库，不用往 Windows 复制脚本。
 
 - 8766 宿主：`D:\13-fc_tool\01-win服务器-通道管理\wsl-control.py`（计划任务 `FC-Wsl-Control` 登录启动），设置与令牌在 `C:\Users\%USERNAME%\.wsl-control\`。
-- WSL 侧 supervisor：`python3 skills/share/serial-bridge/scripts/serial_bridge.py wsl start --config config/serial_bridge.json`，平时由 8766 顺手拉起。
+- WSL 侧 supervisor（2026-12-01 起）：`serial_ctl.py start --config config/serial_bridge.json`，
+  由 8766 的 `services/bridge/start` 拉起；单实例靠 `flock(/run/hplc/serial/serial_ctl.lock)`，
+  重复调 start 直接退出 0。回滚到老双端桥用 `serial_bridge.py wsl start`（8766 设置
+  `bridge.supervisor=serial_bridge` 即可切回）。
 - Windows Python 需装 pyserial；版本 3.13 + pyserial 3.5 已在本机验证。
 - 往 Windows 盘写文件：本机实测（2026-12-01）`.py/.json/.ps1/.html/.bat/.md` 六种扩展名写入 D: 与 C: 后 Windows 侧 md5 与 WSL 一致、无加密乱码；**部署脚本仍要写完回读 md5，不一致就停下报错**。
 
