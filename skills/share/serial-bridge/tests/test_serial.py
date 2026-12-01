@@ -19,7 +19,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent / "scripts"
-spec = importlib.util.spec_from_file_location("serial_cli", SCRIPTS / "serial.py")
+spec = importlib.util.spec_from_file_location("serial_cli", SCRIPTS / "serial_cli.py")
 cli = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cli)
 

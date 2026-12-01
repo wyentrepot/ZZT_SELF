@@ -21,15 +21,19 @@ Windows COMx ──pyserial──► TCP ──► PTY ──► /run/hplc/seria
 
 | 目录 | 内容 | 用途 |
 | --- | --- | --- |
-| `scripts/` | `serial.py` | 操作 CLI：`status` / `use` / `baud` / `free` / `doctor`，直连 8766 |
+| `scripts/` | `serial_cli.py` | 操作 CLI：`status` / `use` / `baud` / `free` / `doctor`，直连 8766 |
 | `scripts/` | `serial_bridge.py` | 单文件双端泵：`windows` 端持 COM，`wsl` 端建 PTY 与软链 |
 | `scripts/` | `verify_bridge.py` | 通道验证客户端，`ok=true` 时退出码 0 |
 | `tests/` | `test_serial.py` / `test_serial_bridge.py` | 纯 WSL 可跑，不依赖 Windows |
 
+> 目录里**不许再有叫 `serial.py` 的文件**：Windows 用 `pythonw 脚本` 跑 `serial_bridge.py` 时
+> 脚本目录排在 `sys.path` 最前，`import serial` 会解析到同目录同名文件，pyserial 拿不到，
+> 报 `module 'serial' has no attribute 'Serial'`（2026-12-01 实际踩过）。
+
 ## 1. 命令
 
 ```bash
-S=skills/share/serial-bridge/scripts/serial.py
+S=skills/share/serial-bridge/scripts/serial_cli.py
 python3 $S status            # 看现在接了什么
 python3 $S use COM9          # 接管，拿 /run/hplc/serial/COM9
 python3 $S baud COM9 19200   # 只改速率
