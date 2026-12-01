@@ -3,7 +3,6 @@
   "frozen_at": "2026-12-01",
   "status": "frozen-skeleton",
   "summary": "Windows 8766 串口代理（agent）与 WSL supervisor（serial_ctl）之间的控制契约。Windows 提供端口与 handle，WSL 按需求开/关，人工只能在 8766 本机否决。数据面不在本契约内（Windows 连 WSL 的 127.0.0.1:<data_port>）。",
-
   "transport": {
     "control": {
       "direction": "WSL -> Windows",
@@ -12,8 +11,18 @@
       "auth_header": "X-Host-Token",
       "token_file_windows": "%USERPROFILE%\\.wsl-control\\token",
       "token_file_wsl": "/mnt/c/Users/<user>/.wsl-control/token",
-      "envelope_ok": {"ok": true, "data": "<payload>"},
-      "envelope_err": {"ok": false, "error": {"code": "<code>", "message": "<human>", "detail": "<object|string|null>"}}
+      "envelope_ok": {
+        "ok": true,
+        "data": "<payload>"
+      },
+      "envelope_err": {
+        "ok": false,
+        "error": {
+          "code": "<code>",
+          "message": "<human>",
+          "detail": "<object|string|null>"
+        }
+      }
     },
     "data": {
       "direction": "Windows -> WSL",
@@ -22,24 +31,75 @@
       "reliability": "TCP 字节流，不做分包与重传；断链由两端重连，缓冲不承诺"
     }
   },
-
   "permissions": {
-    "wsl": ["ports.read", "open", "close", "baud", "handles.read", "blocked.read"],
-    "human_console": ["ports.read", "close", "handles.read", "blocked.read", "block", "unblock"],
+    "wsl": [
+      "ports.read",
+      "open",
+      "close",
+      "baud",
+      "handles.read",
+      "blocked.read"
+    ],
+    "human_console": [
+      "ports.read",
+      "close",
+      "handles.read",
+      "blocked.read",
+      "block",
+      "unblock"
+    ],
     "windows_external": []
   },
-
   "permission_matrix": [
-    {"endpoint": "GET /api/v1/agent/ports", "wsl": true, "human_console": true, "windows_external": false},
-    {"endpoint": "POST /api/v1/agent/open", "wsl": true, "human_console": false, "windows_external": false},
-    {"endpoint": "POST /api/v1/agent/handles/{handle}/close", "wsl": true, "human_console": true, "windows_external": false},
-    {"endpoint": "POST /api/v1/agent/handles/{handle}/baud", "wsl": true, "human_console": false, "windows_external": false},
-    {"endpoint": "GET /api/v1/agent/handles", "wsl": true, "human_console": true, "windows_external": false},
-    {"endpoint": "POST /api/v1/agent/block", "wsl": false, "human_console": true, "windows_external": false},
-    {"endpoint": "POST /api/v1/agent/unblock", "wsl": false, "human_console": true, "windows_external": false},
-    {"endpoint": "GET /api/v1/agent/blocked", "wsl": true, "human_console": true, "windows_external": false}
+    {
+      "endpoint": "GET /api/v1/agent/ports",
+      "wsl": true,
+      "human_console": true,
+      "windows_external": false
+    },
+    {
+      "endpoint": "POST /api/v1/agent/open",
+      "wsl": true,
+      "human_console": false,
+      "windows_external": false
+    },
+    {
+      "endpoint": "POST /api/v1/agent/handles/{handle}/close",
+      "wsl": true,
+      "human_console": true,
+      "windows_external": false
+    },
+    {
+      "endpoint": "POST /api/v1/agent/handles/{handle}/baud",
+      "wsl": true,
+      "human_console": false,
+      "windows_external": false
+    },
+    {
+      "endpoint": "GET /api/v1/agent/handles",
+      "wsl": true,
+      "human_console": true,
+      "windows_external": false
+    },
+    {
+      "endpoint": "POST /api/v1/agent/block",
+      "wsl": false,
+      "human_console": true,
+      "windows_external": false
+    },
+    {
+      "endpoint": "POST /api/v1/agent/unblock",
+      "wsl": false,
+      "human_console": true,
+      "windows_external": false
+    },
+    {
+      "endpoint": "GET /api/v1/agent/blocked",
+      "wsl": true,
+      "human_console": true,
+      "windows_external": false
+    }
   ],
-
   "endpoints": [
     {
       "id": "ports.read",
@@ -51,18 +111,35 @@
       "response": {
         "contract_version": 1,
         "ports": [
-          {"com": "COM9", "present": true, "device": "USB-Enhanced-SERIAL-A CH342 (COM9)",
-           "blocked": false, "owner": "h-7f3a", "port_id": "listener"},
-          {"com": "COM8", "present": true, "device": "USB-Enhanced-SERIAL-A CH342 (COM8)",
-           "blocked": true, "owner": null, "port_id": null}
+          {
+            "com": "COM9",
+            "present": true,
+            "device": "USB-Enhanced-SERIAL-A CH342 (COM9)",
+            "blocked": false,
+            "owner": "h-7f3a",
+            "port_id": "listener"
+          },
+          {
+            "com": "COM8",
+            "present": true,
+            "device": "USB-Enhanced-SERIAL-A CH342 (COM8)",
+            "blocked": true,
+            "owner": null,
+            "port_id": null
+          }
         ],
-        "blocked": ["COM8"]
+        "blocked": [
+          "COM8"
+        ]
       },
       "notes": [
         "present=false 表示系统里没这个 COM（未插/驱动没装），WSL 应报 absent 并退避",
         "owner/port_id 来自 agent 自己的 handle 表，不代表其他进程；其他进程占用只会在 open 时以 COM_BUSY 暴露"
       ],
-      "errors": ["FORBIDDEN", "CONTRACT_VERSION_MISMATCH"]
+      "errors": [
+        "FORBIDDEN",
+        "CONTRACT_VERSION_MISMATCH"
+      ]
     },
     {
       "id": "open",
@@ -92,7 +169,15 @@
         "同一 COM 已有 handle 时返回 COM_BUSY，不做抢占",
         "ptyserial 打开失败按错误类型映射：不存在 -> COM_ABSENT，被占用 -> COM_BUSY，其余 -> BAD_PARAMS"
       ],
-      "errors": ["COM_BLOCKED", "COM_ABSENT", "COM_BUSY", "BAD_PARAMS", "FORBIDDEN", "CONTRACT_VERSION_MISMATCH"]
+      "errors": [
+        "COM_BLOCKED",
+        "COM_ABSENT",
+        "COM_BUSY",
+        "BAD_PARAMS",
+        "FORBIDDEN",
+        "CONTRACT_VERSION_MISMATCH",
+        "DATA_CHANNEL_TIMEOUT"
+      ]
     },
     {
       "id": "close",
@@ -101,9 +186,19 @@
       "caller": "wsl",
       "purpose": "关闭一个 handle，COM 归还系统",
       "request": {},
-      "response": {"contract_version": 1, "handle": "h-7f3a", "com": "COM9", "closed": true},
-      "constraints": ["幂等：handle 不存在返回 success，closed=false"],
-      "errors": ["FORBIDDEN", "CONTRACT_VERSION_MISMATCH"]
+      "response": {
+        "contract_version": 1,
+        "handle": "h-7f3a",
+        "com": "COM9",
+        "closed": true
+      },
+      "constraints": [
+        "幂等：handle 不存在返回 success，closed=false"
+      ],
+      "errors": [
+        "FORBIDDEN",
+        "CONTRACT_VERSION_MISMATCH"
+      ]
     },
     {
       "id": "baud",
@@ -111,10 +206,25 @@
       "path": "/api/v1/agent/handles/{handle}/baud",
       "caller": "wsl",
       "purpose": "只重开该 COM 换速率，数据 socket 与 WSL 侧 PTY 都不重建",
-      "request": {"baudrate": 921600},
-      "response": {"contract_version": 1, "handle": "h-7f3a", "com": "COM9", "baudrate": 921600},
-      "constraints": ["重开窗口内该口字节丢失，协议侧必须能重试", "其他口不受影响"],
-      "errors": ["HANDLE_INVALID", "BAD_PARAMS", "FORBIDDEN", "CONTRACT_VERSION_MISMATCH"]
+      "request": {
+        "baudrate": 921600
+      },
+      "response": {
+        "contract_version": 1,
+        "handle": "h-7f3a",
+        "com": "COM9",
+        "baudrate": 921600
+      },
+      "constraints": [
+        "重开窗口内该口字节丢失，协议侧必须能重试",
+        "其他口不受影响"
+      ],
+      "errors": [
+        "HANDLE_INVALID",
+        "BAD_PARAMS",
+        "FORBIDDEN",
+        "CONTRACT_VERSION_MISMATCH"
+      ]
     },
     {
       "id": "handles.read",
@@ -126,11 +236,21 @@
       "response": {
         "contract_version": 1,
         "handles": [
-          {"handle": "h-7f3a", "com": "COM9", "port_id": "listener", "baudrate": 115200,
-           "opened_at": "2026-12-01T18:12:00", "rx_bytes": 2773, "tx_bytes": 10}
+          {
+            "handle": "h-7f3a",
+            "com": "COM9",
+            "port_id": "listener",
+            "baudrate": 115200,
+            "opened_at": "2026-12-01T18:12:00",
+            "rx_bytes": 2773,
+            "tx_bytes": 10
+          }
         ]
       },
-      "errors": ["FORBIDDEN", "CONTRACT_VERSION_MISMATCH"]
+      "errors": [
+        "FORBIDDEN",
+        "CONTRACT_VERSION_MISMATCH"
+      ]
     },
     {
       "id": "block",
@@ -138,14 +258,26 @@
       "path": "/api/v1/agent/block",
       "caller": "human_console",
       "purpose": "人工否决：把 COM 写进禁用表并关掉它，此后 WSL 再 open 一律被拒",
-      "request": {"com": "COM9", "reason": "人工释放给 Windows 工具"},
-      "response": {"contract_version": 1, "com": "COM9", "blocked": true, "closed_handle": "h-7f3a"},
+      "request": {
+        "com": "COM9",
+        "reason": "人工释放给 Windows 工具"
+      },
+      "response": {
+        "contract_version": 1,
+        "com": "COM9",
+        "blocked": true,
+        "closed_handle": "h-7f3a"
+      },
       "constraints": [
         "只接受回环来源（127.0.0.1 / ::1），WSL 来源直接 FORBIDDEN",
         "顺序不可变：先原子落盘 blocked.json，再 close handle",
         "已在该表里时幂等返回 success"
       ],
-      "errors": ["FORBIDDEN", "BAD_PARAMS", "CONTRACT_VERSION_MISMATCH"]
+      "errors": [
+        "FORBIDDEN",
+        "BAD_PARAMS",
+        "CONTRACT_VERSION_MISMATCH"
+      ]
     },
     {
       "id": "unblock",
@@ -153,10 +285,23 @@
       "path": "/api/v1/agent/unblock",
       "caller": "human_console",
       "purpose": "解禁，允许 WSL 重新接管",
-      "request": {"com": "COM9"},
-      "response": {"contract_version": 1, "com": "COM9", "blocked": false},
-      "constraints": ["只接受回环来源", "不主动替 WSL 打开端口，等它下一轮 reconcile"],
-      "errors": ["FORBIDDEN", "BAD_PARAMS", "CONTRACT_VERSION_MISMATCH"]
+      "request": {
+        "com": "COM9"
+      },
+      "response": {
+        "contract_version": 1,
+        "com": "COM9",
+        "blocked": false
+      },
+      "constraints": [
+        "只接受回环来源",
+        "不主动替 WSL 打开端口，等它下一轮 reconcile"
+      ],
+      "errors": [
+        "FORBIDDEN",
+        "BAD_PARAMS",
+        "CONTRACT_VERSION_MISMATCH"
+      ]
     },
     {
       "id": "blocked.read",
@@ -167,102 +312,334 @@
       "request": null,
       "response": {
         "contract_version": 1,
-        "blocked": {"COM8": {"reason": "人工释放给海思诊断", "blocked_at": "2026-12-01T18:00:00", "by": "dashboard"}}
+        "blocked": {
+          "COM8": {
+            "reason": "人工释放给海思诊断",
+            "blocked_at": "2026-12-01T18:00:00",
+            "by": "dashboard"
+          }
+        }
       },
-      "errors": ["FORBIDDEN", "CONTRACT_VERSION_MISMATCH"]
+      "errors": [
+        "FORBIDDEN",
+        "CONTRACT_VERSION_MISMATCH"
+      ]
     }
   ],
-
   "errors": [
-    {"code": "COM_BLOCKED", "http": 409, "trigger": "COM 在禁用表", "wsl_action": "拆会话，状态 blocked，等轮询解除，不得调 unblock"},
-    {"code": "COM_ABSENT", "http": 404, "trigger": "系统里没有该 COM", "wsl_action": "状态 absent，1s->5s 退避重试"},
-    {"code": "COM_BUSY", "http": 409, "trigger": "被其他 handle 或其他进程占用", "wsl_action": "状态 busy，2s 重试，面板提示"},
-    {"code": "BAD_PARAMS", "http": 400, "trigger": "参数非法或 COM 打开方式不对", "wsl_action": "状态 error，停止重试，上报"},
-    {"code": "HANDLE_INVALID", "http": 404, "trigger": "handle 不存在/已关闭", "wsl_action": "close 视为成功，重建会话"},
-    {"code": "FORBIDDEN", "http": 403, "trigger": "非回环来源调 block/unblock 或无令牌", "wsl_action": "终止操作，记录告警"},
-    {"code": "CONTRACT_VERSION_MISMATCH", "http": 409, "trigger": "双方 contract_version 不一致", "wsl_action": "停止开新口，面板告警"},
-    {"code": "AGENT_DOWN", "http": null, "trigger": "WSL 侧判定：8766 不可达或令牌错", "wsl_action": "状态 agent_down，1s->5s 退避，保留现有 PTY"}
+    {
+      "code": "COM_BLOCKED",
+      "http": 409,
+      "trigger": "COM 在禁用表",
+      "wsl_action": "拆会话，状态 blocked，等轮询解除，不得调 unblock"
+    },
+    {
+      "code": "COM_ABSENT",
+      "http": 404,
+      "trigger": "系统里没有该 COM",
+      "wsl_action": "状态 absent，1s->5s 退避重试"
+    },
+    {
+      "code": "COM_BUSY",
+      "http": 409,
+      "trigger": "被其他 handle 或其他进程占用",
+      "wsl_action": "状态 busy，2s 重试，面板提示"
+    },
+    {
+      "code": "BAD_PARAMS",
+      "http": 400,
+      "trigger": "参数非法或 COM 打开方式不对",
+      "wsl_action": "状态 error，停止重试，上报"
+    },
+    {
+      "code": "HANDLE_INVALID",
+      "http": 404,
+      "trigger": "handle 不存在/已关闭",
+      "wsl_action": "close 视为成功，重建会话"
+    },
+    {
+      "code": "FORBIDDEN",
+      "http": 403,
+      "trigger": "非回环来源调 block/unblock 或无令牌",
+      "wsl_action": "终止操作，记录告警"
+    },
+    {
+      "code": "CONTRACT_VERSION_MISMATCH",
+      "http": 409,
+      "trigger": "双方 contract_version 不一致",
+      "wsl_action": "停止开新口，面板告警"
+    },
+    {
+      "code": "AGENT_DOWN",
+      "http": null,
+      "trigger": "WSL 侧判定：8766 不可达或令牌错",
+      "wsl_action": "状态 agent_down，1s->5s 退避，保留现有 PTY"
+    },
+    {
+      "code": "DATA_CHANNEL_TIMEOUT",
+      "http": null,
+      "trigger": "WSL 本地判定：open 返回成功但 agent 没在时限内连上 data_port",
+      "wsl_action": "关 handle，状态 error，按 AGENT_DOWN 退避重试"
+    }
   ],
-
   "states": {
     "port": {
-      "values": ["idle", "opening", "streaming", "closing", "blocked", "absent", "busy", "error", "agent_down"],
+      "values": [
+        "idle",
+        "opening",
+        "streaming",
+        "closing",
+        "blocked",
+        "absent",
+        "busy",
+        "error",
+        "agent_down"
+      ],
       "initial": "idle",
-      "terminal_in_reconcile": ["blocked", "absent", "busy", "error", "agent_down"],
+      "terminal_in_reconcile": [
+        "blocked",
+        "absent",
+        "busy",
+        "error",
+        "agent_down"
+      ],
       "transitions": [
-        {"from": "idle", "event": "want_open", "to": "opening"},
-        {"from": "opening", "event": "open_ok", "to": "streaming"},
-        {"from": "opening", "event": "err_COM_BLOCKED", "to": "blocked"},
-        {"from": "opening", "event": "err_COM_ABSENT", "to": "absent"},
-        {"from": "opening", "event": "err_COM_BUSY", "to": "busy"},
-        {"from": "opening", "event": "err_other", "to": "error"},
-        {"from": "opening", "event": "err_agent_unreachable", "to": "agent_down"},
-        {"from": "streaming", "event": "want_close", "to": "closing"},
-        {"from": "streaming", "event": "socket_lost", "to": "idle"},
-        {"from": "closing", "event": "closed", "to": "idle"},
-        {"from": "blocked", "event": "blocked_cleared", "to": "idle"},
-        {"from": "absent", "event": "port_present", "to": "idle"},
-        {"from": "busy", "event": "retry_due", "to": "opening"},
-        {"from": "agent_down", "event": "agent_back", "to": "idle"},
-        {"from": "error", "event": "manual_retry", "to": "idle"}
+        {
+          "from": "idle",
+          "event": "want_open",
+          "to": "opening"
+        },
+        {
+          "from": "opening",
+          "event": "open_ok",
+          "to": "streaming"
+        },
+        {
+          "from": "opening",
+          "event": "err_COM_BLOCKED",
+          "to": "blocked"
+        },
+        {
+          "from": "opening",
+          "event": "err_COM_ABSENT",
+          "to": "absent"
+        },
+        {
+          "from": "opening",
+          "event": "err_COM_BUSY",
+          "to": "busy"
+        },
+        {
+          "from": "opening",
+          "event": "err_other",
+          "to": "error"
+        },
+        {
+          "from": "opening",
+          "event": "err_agent_unreachable",
+          "to": "agent_down"
+        },
+        {
+          "from": "streaming",
+          "event": "want_close",
+          "to": "closing"
+        },
+        {
+          "from": "streaming",
+          "event": "socket_lost",
+          "to": "idle"
+        },
+        {
+          "from": "closing",
+          "event": "closed",
+          "to": "idle"
+        },
+        {
+          "from": "blocked",
+          "event": "blocked_cleared",
+          "to": "idle"
+        },
+        {
+          "from": "absent",
+          "event": "port_present",
+          "to": "idle"
+        },
+        {
+          "from": "busy",
+          "event": "retry_due",
+          "to": "opening"
+        },
+        {
+          "from": "agent_down",
+          "event": "agent_back",
+          "to": "idle"
+        },
+        {
+          "from": "error",
+          "event": "manual_retry",
+          "to": "idle"
+        }
       ]
     },
     "agent": {
-      "values": ["unknown", "up", "down", "version_mismatch"],
+      "values": [
+        "unknown",
+        "up",
+        "down",
+        "version_mismatch"
+      ],
       "initial": "unknown",
       "transitions": [
-        {"from": "unknown", "event": "ports_ok", "to": "up"},
-        {"from": "unknown", "event": "http_fail", "to": "down"},
-        {"from": "up", "event": "http_fail", "to": "down"},
-        {"from": "up", "event": "version_diff", "to": "version_mismatch"},
-        {"from": "down", "event": "ports_ok", "to": "up"},
-        {"from": "version_mismatch", "event": "version_same", "to": "up"}
+        {
+          "from": "unknown",
+          "event": "ports_ok",
+          "to": "up"
+        },
+        {
+          "from": "unknown",
+          "event": "http_fail",
+          "to": "down"
+        },
+        {
+          "from": "up",
+          "event": "http_fail",
+          "to": "down"
+        },
+        {
+          "from": "up",
+          "event": "version_diff",
+          "to": "version_mismatch"
+        },
+        {
+          "from": "down",
+          "event": "ports_ok",
+          "to": "up"
+        },
+        {
+          "from": "version_mismatch",
+          "event": "version_same",
+          "to": "up"
+        }
       ]
     }
   },
-
   "backoff": {
-    "COM_ABSENT": {"first_ms": 1000, "max_ms": 5000, "strategy": "exponential", "reset_on": "port_present"},
-    "COM_BUSY": {"first_ms": 2000, "max_ms": 2000, "strategy": "constant"},
-    "COM_BLOCKED": {"retry": false, "reason": "等 ports 轮询里 blocked 消失"},
-    "AGENT_DOWN": {"first_ms": 1000, "max_ms": 5000, "strategy": "exponential", "keep_pty": true},
-    "BAD_PARAMS": {"retry": false, "reason": "参数问题重试无用，必须人工改配置"}
+    "COM_ABSENT": {
+      "first_ms": 1000,
+      "max_ms": 5000,
+      "strategy": "exponential",
+      "reset_on": "port_present"
+    },
+    "COM_BUSY": {
+      "first_ms": 2000,
+      "max_ms": 2000,
+      "strategy": "constant"
+    },
+    "COM_BLOCKED": {
+      "retry": false,
+      "reason": "等 ports 轮询里 blocked 消失"
+    },
+    "AGENT_DOWN": {
+      "first_ms": 1000,
+      "max_ms": 5000,
+      "strategy": "exponential",
+      "keep_pty": true
+    },
+    "BAD_PARAMS": {
+      "retry": false,
+      "reason": "参数问题重试无用，必须人工改配置"
+    },
+    "DATA_CHANNEL_TIMEOUT": {
+      "first_ms": 1000,
+      "max_ms": 5000,
+      "strategy": "exponential"
+    }
   },
-
   "config": {
     "truth_source": "config/serial_bridge.json（WSL 仓库）",
-    "watcher": {"poll_ms": 1000, "reload_on": "mtime 变化", "scope": "增删改只作用于对应口"},
-    "port_fields_used": ["id", "label", "windows_com", "baudrate", "bytesize", "parity", "stopbits", "enabled", "usage", "note"],
-    "legacy_fields_ignored": ["tcp_port", "control_port"],
+    "watcher": {
+      "poll_ms": 1000,
+      "reload_on": "mtime 变化",
+      "scope": "增删改只作用于对应口"
+    },
+    "port_fields_used": [
+      "id",
+      "label",
+      "windows_com",
+      "baudrate",
+      "bytesize",
+      "parity",
+      "stopbits",
+      "enabled",
+      "usage",
+      "note"
+    ],
+    "legacy_fields_ignored": [
+      "tcp_port",
+      "control_port"
+    ],
     "link_dir": "/run/hplc/serial",
     "status_file": "/run/hplc/serial/status.json"
   },
-
   "status_file": {
     "schema_version_kept": 1,
     "append_only": true,
-    "port_fields": ["id", "label", "windows_com", "state", "link", "pts", "data_port", "handle",
-                    "desired_baud", "physical", "client_connected", "rx_bytes", "tx_bytes",
-                    "dropped_bytes", "last_error_code", "last_error_at", "last_error", "retry_at"],
-    "top_fields": ["version", "pid", "started_at", "updated_at", "config", "link_dir", "listen_host",
-                   "agent", "ports", "config_stale"],
-    "agent_block": {"state": "up|down|version_mismatch|unknown", "base_url": "<host>:8766",
-                    "contract_version": 1, "last_error_code": "", "last_ok_at": ""}
+    "port_fields": [
+      "id",
+      "label",
+      "windows_com",
+      "state",
+      "link",
+      "pts",
+      "data_port",
+      "handle",
+      "desired_baud",
+      "physical",
+      "client_connected",
+      "rx_bytes",
+      "tx_bytes",
+      "dropped_bytes",
+      "last_error_code",
+      "last_error_at",
+      "last_error",
+      "retry_at"
+    ],
+    "top_fields": [
+      "version",
+      "pid",
+      "started_at",
+      "updated_at",
+      "config",
+      "link_dir",
+      "listen_host",
+      "agent",
+      "ports",
+      "config_stale"
+    ],
+    "agent_block": {
+      "state": "up|down|version_mismatch|unknown",
+      "base_url": "<host>:8766",
+      "contract_version": 1,
+      "last_error_code": "",
+      "last_ok_at": ""
+    }
   },
-
   "blocked_file": {
     "path_windows": "%USERPROFILE%\\.wsl-control\\blocked.json",
     "schema": {
       "version": 1,
       "blocked": {
-        "COM8": {"reason": "人工释放给海思诊断", "blocked_at": "2026-12-01T18:00:00", "by": "dashboard"}
+        "COM8": {
+          "reason": "人工释放给海思诊断",
+          "blocked_at": "2026-12-01T18:00:00",
+          "by": "dashboard"
+        }
       }
     },
     "write": "临时文件 + os.replace 原子写",
     "load_failure": "按全部未禁用处理并记 error，避免锁死",
     "writer": "仅 8766（human_console 动作）；WSL 只读"
   },
-
   "invariants": [
     "block 优先级最高：即使 serial_bridge.json 里 enabled=true，只要 COM 在 blocked 表，agent 一律拒绝",
     "先落盘禁用再关 COM：反过来会出现 1s 内被 WSL 抢回的窗口",

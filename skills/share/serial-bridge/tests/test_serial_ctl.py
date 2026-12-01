@@ -1,0 +1,243 @@
+# -*- coding: utf-8 -*-
+"""serial_ctl.py 的用例：mock 8766 串口代理，不需要 Windows、不碰真实串口。
+
+覆盖契约里的主路径：开一个口（PTY + 软链 + 字节直通）、blocked 不重试、
+absent 退避、配置禁用即拆、agent 不可达降级、状态文件字段齐全。
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import socket
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+HERE = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("serial_ctl", HERE.parent / "scripts" / "serial_ctl.py")
+ctl = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ctl)
+
+
+class FakeAgent:
+    """最小的 8766 代理：端口表可改，open 时反向连 data_port。"""
+
+    def __init__(self):
+        self.blocked: set[str] = set()
+        self.opens: list[dict] = []
+        self.closed: list[str] = []
+        self.bauds: list[tuple[str, int]] = []
+        self.open_error: dict | None = None
+        self.no_connect = False
+        self.conn = None
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
+        self.port = self._server.server_address[1]
+        self.thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def _handler(self):
+        agent = self
+
+        class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):  # 静音
+                pass
+
+            def _send(self, code, payload):
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _ok(self, data):
+                data.setdefault("contract_version", 1)
+                self._send(200, {"ok": True, "data": data})
+
+            def _err(self, code, http):
+                self._send(http, {"ok": False, "error": {"code": code, "message": code}})
+
+            def do_GET(self):  # noqa: N802
+                if self.path == "/api/v1/agent/ports":
+                    ports = [{"com": "COM12", "present": True, "device": "fake",
+                              "blocked": "COM12" in agent.blocked,
+                              "owner": None, "port_id": None},
+                             {"com": "COM18", "present": True, "device": "fake",
+                              "blocked": "COM18" in agent.blocked,
+                              "owner": None, "port_id": None}]
+                    return self._ok({"ports": ports, "blocked": sorted(agent.blocked)})
+                if self.path == "/api/v1/agent/handles":
+                    return self._ok({"handles": []})
+                return self._err("HANDLE_INVALID", 404)
+
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length) or b"{}")
+                if self.path == "/api/v1/agent/open":
+                    if agent.open_error:
+                        return self._err(agent.open_error["code"], agent.open_error["http"])
+                    if body["com"] in agent.blocked:
+                        return self._err("COM_BLOCKED", 409)
+                    agent.opens.append(body)
+                    handle = "h-%d" % (len(agent.opens))
+                    if not agent.no_connect:
+                        # 反向连数据口，模拟 Windows 端泵
+                        conn = socket.create_connection(("127.0.0.1", body["data_port"]), timeout=3)
+                        agent.conn = conn
+                    return self._ok({"handle": handle, "com": body["com"],
+                                     "data_port": body["data_port"], "data_host": "127.0.0.1"})
+                if self.path.endswith("/close"):
+                    handle = self.path.split("/")[-2]
+                    agent.closed.append(handle)
+                    return self._ok({"handle": handle, "closed": True})
+                if self.path.endswith("/baud"):
+                    handle = self.path.split("/")[-2]
+                    agent.bauds.append((handle, body.get("baudrate")))
+                    return self._ok({"handle": handle, "baudrate": body.get("baudrate")})
+                return self._err("BAD_PARAMS", 400)
+
+        return H
+
+    def stop(self):
+        if self.conn:
+            try:
+                self.conn.close()
+            except OSError:
+                pass
+        self._server.shutdown()
+        self._server.server_close()
+
+
+@pytest.fixture()
+def env(tmp_path):
+    link_dir = tmp_path / "serial"
+    link_dir.mkdir()
+    status = tmp_path / "status.json"
+    agent = FakeAgent()
+    cfg = {
+        "version": 1,
+        "wsl": {"link_dir": str(link_dir), "status_file": str(status)},
+        "ports": [
+            {"id": "cco-main", "label": "CCO", "windows_com": "COM12", "tcp_port": 8819,
+             "baudrate": 115200, "bytesize": 8, "parity": "N", "stopbits": 1, "enabled": True},
+            {"id": "sta-main", "label": "STA", "windows_com": "COM18", "tcp_port": 8818,
+             "baudrate": 115200, "bytesize": 8, "parity": "N", "stopbits": 1, "enabled": False},
+        ],
+    }
+    cfg_path = tmp_path / "serial_bridge.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    sup = ctl.Supervisor(str(cfg_path), ctl.AgentClient("127.0.0.1", agent.port, "t"),
+                         status_path=str(status), link_dir=str(link_dir))
+    yield sup, agent, cfg_path, link_dir, status
+    sup.stop_all()
+    agent.stop()
+
+
+def test_open_creates_link_and_passes_bytes(env):
+    sup, agent, _cfg, link_dir, status = env
+    sup.reconcile()
+    sess = sup.sessions["cco-main"]
+    assert sess.state == "streaming"
+    link = link_dir / "cco-main"
+    assert link.is_symlink()
+    assert os.path.realpath(link).startswith("/dev/pts/")
+
+    # Windows 端发来的字节要出现在 PTY 上
+    agent.conn.sendall(b"beacon-from-cco\r\n")
+    fd = os.open(str(link), os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+        buf = b""
+        for _ in range(50):
+            try:
+                buf += os.read(fd, 4096)
+            except BlockingIOError:
+                pass
+            if b"beacon-from-cco" in buf:
+                break
+            time.sleep(0.02)
+    finally:
+        os.close(fd)
+    assert b"beacon-from-cco" in buf, buf
+
+    sup.write_status()
+    data = json.loads(status.read_text(encoding="utf-8"))
+    port = data["ports"]["cco-main"]
+    assert port["state"] == "streaming"
+    assert port["client_connected"] is True
+    assert port["last_error_code"] == ""
+    assert data["agent"]["state"] == "up"
+    # 旧字段仍在（工作台读）
+    for field in ("tcp_port", "control_port", "listening", "rx_bytes", "tx_bytes", "pts"):
+        assert field in port
+    assert port["rx_bytes"] >= len(b"beacon-from-cco\r\n")
+
+
+def test_blocked_tears_down_and_does_not_retry(env):
+    sup, agent, _cfg, link_dir, _status = env
+    sup.reconcile()
+    assert sup.sessions["cco-main"].state == "streaming"
+    agent.blocked.add("COM12")
+    sup.reconcile()
+    assert not (link_dir / "cco-main").is_symlink()
+    sess = sup.sessions["cco-main"]
+    assert sess.state == "blocked"
+    assert sess.retry_at == 0.0  # blocked 不重试
+    before = len(agent.opens)
+    sup.reconcile()
+    assert len(agent.opens) == before
+
+
+def test_absent_backs_off(env):
+    sup, agent, _cfg, _link_dir, _status = env
+    agent.open_error = {"code": "COM_ABSENT", "http": 404}
+    sup.reconcile()
+    sess = sup.sessions["cco-main"]
+    assert sess.state == "absent"
+    assert sess.last_error_code == "COM_ABSENT"
+    assert sess.retry_at > 0
+
+
+def test_disable_in_config_tears_down(env):
+    sup, _agent, cfg_path, link_dir, _status = env
+    sup.reconcile()
+    assert (link_dir / "cco-main").is_symlink()
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg["ports"][0]["enabled"] = False
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    os.utime(cfg_path, (time.time() + 1, time.time() + 1))
+    sup.reconcile()
+    assert "cco-main" not in sup.sessions
+    assert not (link_dir / "cco-main").is_symlink()
+
+
+def test_agent_down_degrades(env):
+    sup, agent, _cfg, link_dir, status = env
+    sup.reconcile()
+    agent.stop()
+    sup.reconcile()
+    assert sup.agent_state == "down"
+    sess = sup.sessions.get("cco-main")
+    assert sess is not None and sess.state == "agent_down"
+    sup.write_status()
+    data = json.loads(status.read_text(encoding="utf-8"))
+    assert data["agent"]["state"] == "down"
+    assert data["agent"]["last_error_code"] == "AGENT_DOWN"
+
+
+def test_data_timeout_closes_handle(env):
+    """agent 说打开成功却不回连：必须关 handle、记 DATA_CHANNEL_TIMEOUT。"""
+    sup, agent, _cfg, _link_dir, _status = env
+    agent.no_connect = True
+    sup.accept_timeout = 0.3
+    sup.reconcile()
+    sess = sup.sessions["cco-main"]
+    assert sess.state == "error"
+    assert sess.last_error_code == "DATA_CHANNEL_TIMEOUT"
+    assert agent.closed == ["h-1"]
+    assert sess.retry_at > 0
