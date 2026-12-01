@@ -241,3 +241,24 @@ def test_data_timeout_closes_handle(env):
     assert sess.last_error_code == "DATA_CHANNEL_TIMEOUT"
     assert agent.closed == ["h-1"]
     assert sess.retry_at > 0
+
+
+def test_start_is_single_instance(tmp_path, monkeypatch):
+    """第二次 start 必须直接退出，不能起第二个 supervisor 抢口。"""
+    cfg = tmp_path / "serial_bridge.json"
+    cfg.write_text(json.dumps({"version": 1, "ports": []}), encoding="utf-8")
+    lock = tmp_path / "ctl.lock"
+
+    import fcntl
+    monkeypatch.setattr(ctl, "LOCK_FILE", str(lock))
+    monkeypatch.setattr(ctl, "PID_FILE", str(tmp_path / "ctl.pid"))
+    monkeypatch.setenv("SERIAL_AGENT_HOST", "127.0.0.1")
+
+    holder = open(str(lock), "a+")
+    fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        rc = ctl.main(["start", "--config", str(cfg)])
+        assert rc == 0                       # 不报错，只是不动手
+        assert not (tmp_path / "ctl.pid").exists()
+    finally:
+        holder.close()

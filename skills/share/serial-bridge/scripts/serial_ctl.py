@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import fcntl
 import glob
 import ipaddress
 import json
@@ -49,6 +50,7 @@ ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 DEFAULT_STATUS = "/run/hplc/serial/status.json"
 DEFAULT_LINK_DIR = "/run/hplc/serial"
 PID_FILE = "/run/hplc/serial/serial_ctl.pid"
+LOCK_FILE = "/run/hplc/serial/serial_ctl.lock"
 
 # 契约里的退避表（ms）
 BACKOFF = {
@@ -714,9 +716,19 @@ def cmd_start(args) -> int:
         return 2
     agent = AgentClient(host, port, token)
     sup = Supervisor(args.config, agent)
+    lock_fh = None
     if not args.once:
+        # 单实例：8766 可能重复调 start，两个 supervisor 会互相抢口（2026-12-01 实际发生过）
         try:
-            os.makedirs(os.path.dirname(PID_FILE) or "/run/hplc/serial", exist_ok=True)
+            os.makedirs(os.path.dirname(LOCK_FILE) or "/run/hplc/serial", exist_ok=True)
+            lock_fh = open(LOCK_FILE, "a+")
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            log("已有 supervisor 在跑（锁被持有），本次不启动")
+            if lock_fh is not None:
+                lock_fh.close()
+            return 0
+        try:
             with open(PID_FILE, "w", encoding="utf-8") as fh:
                 fh.write(str(os.getpid()))
         except OSError:
