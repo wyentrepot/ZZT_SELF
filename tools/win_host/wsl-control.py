@@ -41,7 +41,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 SERVICE = "wsl-control"
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -85,7 +85,14 @@ DEFAULT_SETTINGS = {
         "port": 8765,
         "start_timeout_seconds": 30,
     },
-    "workbench": {"port": 8790, "health_path": "/api/health"},
+    "workbench": {
+        "port": 8790,
+        "health_path": "/api/health",
+        # 工作台跑在 WSL 里，由 systemd 单元托管（Restart=always）；
+        # 启停必须走 systemctl，直接杀进程只会被 5 秒后拉起。
+        "unit": "zzt-workbench.service",
+        "start_timeout_seconds": 30,
+    },
 }
 
 # ---------------------------------------------------------------- 基础工具
@@ -324,6 +331,18 @@ class WindowsHost:
         except OSError:
             return False
 
+    def control_send(self, port: int, payload: dict,
+                     timeout: float = 1.0) -> tuple[bool, str]:
+        """向桥的控制口下发一条 JSON 指令，并读回一行响应。"""
+        try:
+            with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout) as sock:
+                sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+                sock.settimeout(timeout)
+                raw = sock.recv(4096)
+            return True, raw.decode("utf-8", errors="replace").strip()
+        except OSError as exc:
+            return False, str(exc)
+
     def http_json(self, url: str, timeout: float = 1.5):
         try:
             req = urllib.request.Request(url, headers={"Accept": "application/json"})
@@ -367,10 +386,14 @@ def _com_sort_key(com: str):
 
 # 端口映射增改的校验规则与自动分配范围
 _ID_PATTERN = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
+# 桥配置_id 允许大写（serial_bridge.py 的 _ID_RE 是 [A-Za-z0-9_.-]{1,64}），
+# 因此“id 缺省取 COM 名”可以把 COM9 直接当 id，路径即 /run/hplc/serial/COM9。
+_BRIDGE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _COM_PATTERN = re.compile(r"^COM\d+$", re.IGNORECASE)
 _PARITIES = ("N", "E", "O")
 _TCP_RANGE = range(8818, 8900)
 _CTL_RANGE = range(9818, 9900)
+DEFAULT_LINK_DIR = "/run/hplc/serial"
 # 仅这些字段变化时无需重启桥（Windows 桥/WSL supervisor 都不读它们）
 _LABEL_ONLY_FIELDS = ("label", "usage")
 _PORT_FIELDS_EDITABLE = ("label", "usage", "windows_com", "baudrate", "bytesize",
@@ -417,6 +440,7 @@ class HostAgent:
             "bridge": threading.Lock(),
             "gateway": threading.Lock(),
             "diag": threading.Lock(),
+            "workbench": threading.Lock(),
             "config": threading.Lock(),
         }
 
@@ -577,11 +601,18 @@ class HostAgent:
     def diag_status(self) -> dict:
         task = self.settings["diag"]["task"]
         port = int(self.settings["diag"]["port"])
-        rc, out = self.host.run(["schtasks", "/Query", "/TN", task, "/FO", "LIST"], timeout=8)
+        rc, out = self.host.run(["schtasks", "/Query", "/TN", task, "/FO", "LIST", "/V"], timeout=8)
         installed = rc == 0
         state = None
         if installed:
             state = "Running" if ("Running" in out or "正在运行" in out) else "Stopped"
+        task_com = None
+        if installed:
+            tr = self._diag_task_tr(out)
+            if tr:
+                m = re.search(r"(?i)--com[=\s]+(\S+)", tr)
+                if m:
+                    task_com = m.group(1).upper()
         health = self.host.http_json("http://127.0.0.1:%d/health" % port, timeout=1.5)
         detail = self.host.http_json("http://127.0.0.1:%d/api/state" % port, timeout=1.5) \
             if health else None
@@ -592,6 +623,7 @@ class HostAgent:
             "task": task,
             "task_installed": installed,
             "task_state": state,
+            "task_com": task_com,
             "health_ok": health is not None,
             "health": ({"service": health.get("service"), "version": health.get("version")}
                        if isinstance(health, dict) else None),
@@ -607,6 +639,7 @@ class HostAgent:
         path = self.settings["workbench"]["health_path"]
         body = self.host.http_json("http://127.0.0.1:%d%s" % (port, path), timeout=1.0)
         return {"port": port, "reachable": body is not None,
+                "unit": self.settings["workbench"]["unit"],
                 "health": body if isinstance(body, dict) else None}
 
     # ---- 端口归属 ----
@@ -617,6 +650,7 @@ class HostAgent:
         diag = snapshot["diag"]
         diag_state = diag.get("state") or {}
         diag_com = diag_state.get("port") if diag_state.get("port_open") else None
+        link_dir = self._link_dir().rstrip("/")
         out = []
         for item in bridge["config"]["ports"]:
             pid = item["id"]
@@ -643,7 +677,7 @@ class HostAgent:
                 "usage": item.get("usage"),
                 "enabled": item["enabled"],
                 "owner": owner,
-                "baud": item.get("baudrate"),
+                "rate": item.get("baudrate"),
                 "parity": item.get("parity"),
                 "bridge": {
                     "client_connected": client,
@@ -651,7 +685,7 @@ class HostAgent:
                     "desired_baud": runtime.get("desired_baud"),
                     "last_error": runtime.get("last_error") or "",
                 },
-                "link": runtime.get("link"),
+                "link": runtime.get("link") or ("%s/%s" % (link_dir, pid)),
                 "pts": runtime.get("pts"),
             })
         for entry in out:
@@ -763,6 +797,8 @@ class HostAgent:
                 return self._gateway_start()
             if name == "diag":
                 return self._diag_action("start")
+            if name == "workbench":
+                return self._workbench_action("start")
             raise HostError("UNKNOWN_SERVICE", "未知服务：%s" % name)
         finally:
             self.invalidate()
@@ -775,6 +811,8 @@ class HostAgent:
                 return self._gateway_stop()
             if name == "diag":
                 return self._diag_action("stop")
+            if name == "workbench":
+                return self._workbench_action("stop")
             raise HostError("UNKNOWN_SERVICE", "未知服务：%s" % name)
         finally:
             self.invalidate()
@@ -783,6 +821,8 @@ class HostAgent:
         try:
             if name == "diag":
                 return self._diag_action("restart")
+            if name == "workbench":
+                return self._workbench_action("restart")
             if name == "bridge":
                 self._bridge_stop()
                 return self._bridge_start()
@@ -955,6 +995,125 @@ class HostAgent:
             raise HostError("DIAG_NOT_READY", "诊断服务 %d 秒内 8765 未就绪"
                             % self.settings["diag"]["start_timeout_seconds"])
 
+    @staticmethod
+    def _diag_task_tr(query_out: str) -> str | None:
+        """从 schtasks /Query /V 的 LIST 输出里解析任务运行命令（含 fc_service.py 的行）。
+        标签文本随系统语言变化，不能按 'Task To Run' 匹配。"""
+        for line in query_out.splitlines():
+            if "fc_service.py" not in line or ":" not in line:
+                continue
+            return line.split(":", 1)[1].strip()
+        return None
+
+    def diag_set_com(self, com: str) -> dict:
+        """更换诊断服务串口：改 FC-Diag-Service 的 /TR 注入 --com 并重启任务。
+        诊断服务独占该 COM，桥映射不参与；目标口若被已接管映射占用则拒绝。"""
+        with self._action_locks["diag"]:
+            com = self._norm_com(com)
+            present = {str(item.get("com") or "").upper()
+                       for item in self.host.serial_ports()}
+            if com not in present:
+                raise HostError("COM_ABSENT", "系统里没有 %s（设备没插？）" % com,
+                                {"present": sorted(present)})
+            cfg_state = self.bridge_config_state()
+            for p in cfg_state.get("ports", []):
+                if p.get("enabled") and str(p.get("windows_com") or "").upper() == com:
+                    raise HostError("COM_IN_USE",
+                                    "%s 已被串口桥映射「%s」接管，请先释放它" % (com, p.get("id")),
+                                    {"port_id": p.get("id")})
+            task = self.settings["diag"]["task"]
+            rc, out = self.host.run(["schtasks", "/Query", "/TN", task, "/FO", "LIST", "/V"],
+                                    timeout=8)
+            if rc != 0:
+                raise HostError("DIAG_TASK_FAILED", "未找到计划任务 %s" % task, {"task": task})
+            tr = self._diag_task_tr(out)
+            if not tr:
+                raise HostError("DIAG_TASK_TR_UNKNOWN",
+                                "无法从 %s 的定义里解析出 fc_service.py 启动命令，"
+                                "请手动改任务参数" % task)
+            old_com = None
+            m = re.search(r"(?i)--com[=\s]+(\S+)", tr)
+            if m:
+                old_com = m.group(1).upper()
+            new_tr = re.sub(r"(?i)\s*--com(=?\s*\S+)?", "", tr).strip() + " --com " + com
+            self.host.run(["schtasks", "/End", "/TN", task], timeout=10)
+            time.sleep(1)
+            rc, out = self.host.run(["schtasks", "/Change", "/TN", task, "/TR", new_tr],
+                                    timeout=10)
+            if rc != 0:
+                self.host.run(["schtasks", "/Run", "/TN", task], timeout=10)
+                raise HostError("DIAG_TR_CHANGE_FAILED",
+                                "schtasks /Change 失败：%s（可改用 "
+                                "win_service\\task_switch_elevated.ps1 手动换口）" % out.strip())
+            rc, out = self.host.run(["schtasks", "/Run", "/TN", task], timeout=10)
+            if rc != 0:
+                raise HostError("DIAG_TASK_FAILED", "schtasks /Run 失败：%s" % out.strip(),
+                                {"task": task, "tr": new_tr})
+            port = int(self.settings["diag"]["port"])
+            deadline = self.clock() + float(self.settings["diag"]["start_timeout_seconds"])
+            while self.clock() < deadline:
+                if self.host.http_json("http://127.0.0.1:%d/health" % port, timeout=1.0):
+                    st = self.diag_status()
+                    # 同步禁用态映射的记录口（不重启桥），避免页面“绑死旧口”的错觉
+                    synced, sync_failed = [], []
+                    for p in cfg_state.get("ports", []):
+                        pid_ = p.get("id")
+                        if not pid_ or p.get("enabled"):
+                            continue
+                        if str(p.get("windows_com") or "").upper() != (old_com or ""):
+                            continue
+                        try:
+                            self.update_port(pid_, {"windows_com": com}, restart=False)
+                            synced.append(pid_)
+                        except HostError as exc:
+                            sync_failed.append("%s: %s" % (pid_, exc.message))
+                    return {"changed": True, "com": com, "previous": old_com,
+                            "task": task, "status": st,
+                            "synced_mappings": sorted(synced),
+                            "sync_failed": sync_failed}
+                time.sleep(1.0)
+            raise HostError("DIAG_NOT_READY", "换口后诊断服务 %d 秒内 8765 未就绪"
+                            % self.settings["diag"]["start_timeout_seconds"])
+
+    def _workbench_action(self, action: str) -> dict:
+        """在 WSL 侧用 systemctl 启停工作台。
+
+        工作台由 systemd 单元托管（`Restart=always`），直接杀进程会被 systemd
+        5 秒后重新拉起；因此这里只操作单元，不碰进程。`stop` 后按探活确认端口
+        真的不再响应，避免“点了停止却在重启窗口里”的假成功。
+        """
+        with self._action_locks["workbench"]:
+            cfg = self.settings["workbench"]
+            unit = cfg["unit"]
+            port = int(cfg["port"])
+            rc, out = self._wsl_systemctl("%s %s" % (action, unit), timeout=25)
+            if rc != 0:
+                raise HostError("WORKBENCH_SYSTEMCTL_FAILED",
+                                "systemctl %s %s 失败：%s" % (action, unit, out.strip()),
+                                {"unit": unit, "action": action, "exit_code": rc})
+            deadline = self.clock() + float(cfg["start_timeout_seconds"])
+            while self.clock() < deadline:
+                alive = self.host.http_json("http://127.0.0.1:%d%s" % (port, cfg["health_path"]),
+                                            timeout=1.0) is not None
+                if action == "stop" and not alive:
+                    return {"action": action, "unit": unit, "status": self.workbench_status()}
+                if action != "stop" and alive:
+                    return {"action": action, "unit": unit, "status": self.workbench_status()}
+                time.sleep(1.0)
+            if action == "stop":
+                raise HostError("WORKBENCH_STOP_TIMEOUT",
+                                "已下发停止，但 %d 秒内 %d 仍在响应（单元可能被别的路径拉起）"
+                                % (cfg["start_timeout_seconds"], port), {"unit": unit})
+            raise HostError("WORKBENCH_NOT_READY",
+                            "工作台 %d 秒内 %d 未就绪：%s"
+                            % (cfg["start_timeout_seconds"], port, out.strip()),
+                            {"unit": unit})
+
+    def _wsl_systemctl(self, task: str, timeout: float = 25.0) -> tuple[int, str]:
+        """在 WSL 里执行 systemctl（工作台是系统级单元，需 root）。"""
+        return self.host.run(["wsl.exe", "-d", self.settings["wsl"]["distro"], "-u", "root", "-e",
+                              "bash", "-lc", "systemctl %s" % task], timeout=timeout)
+
     # ---- 逐口开关 ----
     def _restart_bridge_chain(self) -> dict:
         """配置变更后的统一重启链：停 Windows 桥（释放 COM）→ 重启 WSL supervisor
@@ -1010,6 +1169,97 @@ class HostAgent:
             self.invalidate()
             result["status"] = self.bridge_status()
             return result
+
+    def set_port_baud(self, port_id: str, baudrate: int) -> dict:
+        """热改波特率：只动这一个口，不重启全局桥。
+
+        两条路径，任一成功即可：
+        1) 应用已打开该 PTY → 在 PTY 上设 termios speed，桥的 termios watcher
+           经控制口通知 Windows 重开 COM（这是桥本来就支持的动态波特率）；
+        2) 应用没开 → 直接把 desired_baud 写进控制口，由桥重开 COM。
+        配置同步写回 serial_bridge.json，重启后仍按新速率起。
+        """
+        with self._action_locks["config"]:
+            cfg, text, path = self._load_config_json()
+            target = next((p for p in cfg["ports"] if p.get("id") == port_id), None)
+            if target is None:
+                raise HostError("PORT_NOT_FOUND", "桥配置里没有端口：%s" % port_id,
+                                {"ports": [p.get("id") for p in cfg["ports"]]})
+            rate = self._norm_int(baudrate, "baudrate", 50, 12_000_000)
+            previous = int(target.get("baudrate") or 0)
+            link = self._link_for(port_id)
+            applied = "none"
+            detail = ""
+            if rate != previous:
+                # 先让它生效，再落配置：生效失败就不留一个和实机不符的配置。
+                ok, detail = self._wsl_set_baud(link, rate)
+                applied = "termios" if ok else "none"
+                if ok:
+                    target["baudrate"] = rate
+                    self._save_config_json(cfg, text, path)
+            self.invalidate()
+            return {"port": port_id, "link": link, "baudrate": rate,
+                    "previous": previous, "changed": rate != previous,
+                    "applied": applied, "detail": detail,
+                    "restarted": False,
+                    "status": self.ports_view(self.status())}
+
+    def set_port_baud_via_control(self, port_id: str, baudrate: int) -> dict:
+        """兜底路径：应用没打开 PTY 时，直接给桥控制口下发 desired_baud。"""
+        with self._action_locks["config"]:
+            cfg, text, path = self._load_config_json()
+            target = next((p for p in cfg["ports"] if p.get("id") == port_id), None)
+            if target is None:
+                raise HostError("PORT_NOT_FOUND", "桥配置里没有端口：%s" % port_id,
+                                {"ports": [p.get("id") for p in cfg["ports"]]})
+            rate = self._norm_int(baudrate, "baudrate", 50, 12_000_000)
+            control_port = int(target.get("control_port") or (int(target["tcp_port"]) + 1000))
+            ok, detail = self.host.control_send(control_port,
+                                                {"type": "config", "baudrate": rate,
+                                                 "source": "host-control"})
+            if ok:
+                target["baudrate"] = rate
+                self._save_config_json(cfg, text, path)
+            self.invalidate()
+            return {"port": port_id, "baudrate": rate, "changed": ok,
+                    "applied": "control" if ok else "none", "detail": detail,
+                    "restarted": False}
+
+    def _link_for(self, port_id: str) -> str:
+        """PTY 软链路径：link_dir + id（与 serial_bridge.py 的 PtBridge 一致）。"""
+        return "%s/%s" % (self._link_dir().rstrip("/"), port_id)
+
+    def _link_dir(self) -> str:
+        """桥配置里的 link_dir；读不到就退回默认。"""
+        text = self.host.read_text(self.bridge_config())
+        if text:
+            try:
+                return (json.loads(text).get("wsl") or {}).get("link_dir") or DEFAULT_LINK_DIR
+            except ValueError:
+                pass
+        return DEFAULT_LINK_DIR
+
+    def _wsl_set_baud(self, link: str, baudrate: int) -> tuple[bool, str]:
+        """在 WSL 里对 PTY 设 termios speed，触发桥的动态波特率链路。"""
+        script = (
+            "import os,termios,sys\n"
+            "path,baud=sys.argv[1],int(sys.argv[2])\n"
+            "speed=getattr(termios,'B'+str(baud),None)\n"
+            "if speed is None: sys.exit('不支持的波特率：%d'%baud)\n"
+            "fd=os.open(path,os.O_RDONLY|os.O_NOCTTY|os.O_NONBLOCK)\n"
+            "try:\n"
+            "    a=termios.tcgetattr(fd)\n"
+            "    a[4]=a[5]=speed\n"
+            "    termios.tcsetattr(fd,termios.TCSANOW,a)\n"
+            "finally:\n"
+            "    os.close(fd)\n"
+        )
+        rc, out = self.host.run(["wsl.exe", "-d", self.settings["wsl"]["distro"], "-u", "root",
+                                 "-e", "python3", "-c", script, link, str(baudrate)], timeout=10)
+        detail = (out or "").strip()
+        if rc != 0:
+            return False, detail or ("termios 设置失败（rc=%d）：%s" % (rc, link))
+        return True, "termios"
 
     # ---- 端口映射增改（配置真相源：WSL 侧 serial_bridge.json，经 UNC 读写） ----
     def _load_config_json(self) -> tuple[dict, str, str]:
@@ -1096,18 +1346,20 @@ class HostAgent:
         return num
 
     def create_port(self, body: dict, restart: bool = True) -> dict:
-        """添加端口映射。tcp/control 端口缺省时自动挑空闲号。"""
+        """接管一个 Windows COM。id 缺省取 COM 名（路径即 /run/hplc/serial/COM9）；
+        串口参数缺省 115200/8/N/1；tcp/control 端口自动挑空闲号。"""
         with self._action_locks["config"]:
             cfg, text, path = self._load_config_json()
-            port_id = str(body.get("id") or "").strip()
-            if not _ID_PATTERN.match(port_id):
+            com = self._norm_com(body.get("windows_com") or body.get("com"))
+            port_id = str(body.get("id") or "").strip() or com
+            if not _BRIDGE_ID_PATTERN.match(port_id):
                 raise HostError("VALIDATION",
-                                "id 需以小写字母开头，仅含小写字母/数字/连字符，2~32 字符：%r" % port_id,
+                                "id 需以字母或数字开头，仅含字母/数字/下划线/点/连字符，"
+                                "1~64 字符：%r" % port_id,
                                 {"field": "id"})
             if any(p.get("id") == port_id for p in cfg["ports"]):
                 raise HostError("PORT_EXISTS", "端口 id 已存在：%s" % port_id,
                                 {"existing": [p.get("id") for p in cfg["ports"]]})
-            com = self._norm_com(body.get("windows_com"))
             self._ensure_com_free(cfg, com)
             item = {
                 "id": port_id,
@@ -1350,8 +1602,8 @@ class HostAgent:
         wb = snap["host"]["workbench"]
         add("workbench", "ok" if wb["reachable"] else "info",
             "工作台 8790",
-            "可达" if wb["reachable"] else "不可达（在线类技能需要它；在 WSL 侧启动）",
-            "WSL: python3 <WORKBENCH_ROOT>/apps/workbench/run.py")
+            "可达" if wb["reachable"] else "不可达（在线类技能需要它）",
+            "POST /api/v1/services/workbench/start（启动 WSL 单元 %s）" % wb["unit"])
 
         conflicts = [p for p in snap["ports"] if p.get("conflict")]
         if conflicts:
@@ -1404,19 +1656,25 @@ class HostAgent:
                 "gateway": {"service": "解析网关 8700",
                             "actions": ["start", "stop", "restart"]},
                 "diag": {"service": "FC 诊断服务 8765",
-                         "actions": ["start", "stop", "restart"]},
+                         "actions": ["start", "stop", "restart", "com"]},
+                "workbench": {"service": "AI 工作台 8790（WSL systemd 单元）",
+                              "actions": ["start", "stop", "restart"],
+                              "unit": self.settings["workbench"]["unit"]},
             },
-            "ports": {"actions": ["enable", "disable", "create", "update", "batch"],
-                      "note": "逐口开关/增改会改 config/serial_bridge.json 并按需重启 Windows 桥；"
-                              "一键释放/接管只重启一次桥"},
+            "ports": {"actions": ["enable", "disable", "baud", "create", "update", "batch"],
+                      "note": "接管只需 {com}：id 缺省取 COM 名（路径 /run/hplc/serial/<COM>），"
+                              "串口参数缺省 115200/8/N/1；只有新增/改 COM 才重启桥，"
+                              "POST /api/v1/ports/{id}/baud 改波特率不重启"},
             "removed": {"/api/usbipd/*": "2026-11-17 移除；串口统一走 Python 桥"},
             "endpoints": [
                 "GET /health", "GET /api/v1/caps", "GET /api/v1/status",
                 "GET /api/v1/ports", "POST /api/v1/ports/{id}/{enable|disable}",
-                "POST /api/v1/ports", "PATCH /api/v1/ports/{id}",
+                "POST /api/v1/ports/{id}/baud {baudrate}",
+                "POST /api/v1/ports {com, rate?, id?}", "PATCH /api/v1/ports/{id}",
                 "POST /api/v1/ports/batch {action: enable|disable, ids?}",
                 "GET /api/v1/coms?fresh=1",
                 "GET /api/v1/services", "POST /api/v1/services/{name}/{start|stop|restart}",
+                "POST /api/v1/services/diag/com {com}",
                 "POST /api/v1/doctor", "GET /api/v1/logs?source=...&lines=N",
                 "GET /api/v1/audit?lines=N",
             ],
@@ -1612,7 +1870,8 @@ class ControlHandler(BaseHTTPRequestHandler):
                 self._ok({"bridge": {"windows": snap["bridge"]["windows"],
                                      "wsl": {"running": snap["bridge"]["wsl"]["running"],
                                              "pid": snap["bridge"]["wsl"].get("pid")}},
-                          "gateway": snap["gateway"], "diag": snap["diag"]})
+                          "gateway": snap["gateway"], "diag": snap["diag"],
+                          "workbench": snap["host"]["workbench"]})
                 return
             if path.startswith("/api/v1/services/"):
                 self._handle_service(path, method)
@@ -1716,10 +1975,18 @@ class ControlHandler(BaseHTTPRequestHandler):
         if len(parts) == 4 and method == "PATCH":
             self._handle_port_update(parts[3])
             return
+        # POST /api/v1/ports/{id}/baud —— 只改波特率，不重启桥
+        if len(parts) == 5 and parts[4] == "baud":
+            if method != "POST":
+                self._err(405, HostError("METHOD_NOT_ALLOWED", "改波特率请用 POST"))
+                return
+            self._handle_port_baud(parts[3])
+            return
         # POST /api/v1/ports/{id}/{action}
         if len(parts) != 5 or parts[4] not in ("enable", "disable"):
             self._err(404, HostError("NOT_FOUND",
-                                     "用法：/api/v1/ports/{id}/enable|disable 或 PATCH /api/v1/ports/{id}"))
+                                     "用法：/api/v1/ports/{id}/enable|disable|baud 或 "
+                                     "PATCH /api/v1/ports/{id}"))
             return
         if method != "POST":
             self._err(405, HostError("METHOD_NOT_ALLOWED", "端口开关请用 POST"))
@@ -1742,16 +2009,37 @@ class ControlHandler(BaseHTTPRequestHandler):
 
     def _handle_ports_create(self):
         body = self._body()
+        # 窄接口：{"com":"COM9","rate":115200,"id":可选} —— 接管的最小形式
+        if "baudrate" not in body and "rate" in body:
+            body = dict(body, baudrate=body["rate"])
         try:
             result = self.agent.create_port(body, restart=self._restart_flag(body))
         except HostError as exc:
-            self.agent.audit("port.create", str(body.get("id") or "?"), _client_ip(self),
-                             False, exc.message)
+            self.agent.audit("port.create", str(body.get("id") or body.get("com") or "?"),
+                             _client_ip(self), False, exc.message)
             raise
         created = result.get("created") or {}
         self.agent.audit("port.create", created.get("id") or "?", _client_ip(self), True,
                          detail={"com": created.get("windows_com"),
                                  "restarted": result.get("restarted")})
+        self._ok(result)
+
+    def _handle_port_baud(self, port_id: str):
+        body = self._body()
+        try:
+            rate = body.get("baudrate", body.get("rate"))
+            if rate in (None, ""):
+                raise HostError("VALIDATION", "缺少 baudrate（或 rate）", {"field": "baudrate"})
+            result = self.agent.set_port_baud(port_id, rate)
+            if result.get("applied") == "none":
+                result["fallback"] = self.agent.set_port_baud_via_control(port_id, rate)
+        except HostError as exc:
+            self.agent.audit("port.baud", port_id, _client_ip(self), False, exc.message)
+            raise
+        self.agent.audit("port.baud", port_id, _client_ip(self),
+                         result.get("applied") != "none",
+                         detail={"baudrate": result.get("baudrate"),
+                                 "applied": result.get("applied")})
         self._ok(result)
 
     def _handle_port_update(self, port_id: str):
@@ -1789,9 +2077,26 @@ class ControlHandler(BaseHTTPRequestHandler):
 
     def _handle_service(self, path: str, method: str):
         parts = [p for p in path.split("/") if p]
+        # POST /api/v1/services/diag/com —— 更换诊断服务串口（改任务 /TR 并重启）
+        if len(parts) == 5 and parts[3] == "diag" and parts[4] == "com":
+            if method != "POST":
+                self._err(405, HostError("METHOD_NOT_ALLOWED", "换口请用 POST"))
+                return
+            body = self._body()
+            try:
+                result = self.agent.diag_set_com(str(body.get("com") or ""))
+            except HostError as exc:
+                self.agent.audit("service.diag.com", str(body.get("com") or "?"),
+                                 _client_ip(self), False, exc.message)
+                raise
+            self.agent.audit("service.diag.com", "%s->%s"
+                             % (result.get("previous") or "?", result.get("com")),
+                             _client_ip(self), True)
+            self._ok(result)
+            return
         if len(parts) != 5 or parts[4] not in ("start", "stop", "restart", "toggle"):
             self._err(404, HostError("NOT_FOUND",
-                                     "用法：/api/v1/services/{bridge|gateway|diag}/{start|stop|restart}"))
+                                     "用法：/api/v1/services/{bridge|gateway|diag|workbench}/{start|stop|restart}"))
             return
         if method != "POST":
             self._err(405, HostError("METHOD_NOT_ALLOWED", "服务动作请用 POST"))

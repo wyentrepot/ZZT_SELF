@@ -1,146 +1,159 @@
-# WSL 控制接口对接文档（v2）
+# WSL 控制接口对接文档
 
-Windows 侧常驻控制服务 `wsl-control.py`（计划任务 `FC-Wsl-Control` 拉起），
-把 **串口桥 / 解析网关 8700 / 海思诊断服务 8765** 的状态与开关收敛成**一个 HTTP 入口**，
-并自带看板页面。前端（WSL 侧）只对接这一个地址即可。
-
-> v2.1（2026-11-19）：串口映射增改（添加/编辑/一键释放/一键接管）+ 独立串口扫描接口，见下。
->
-> v2（2026-11-17）：数据面改为纯 Python 直读/直测，不再每次 fork `uart-map.ps1`
-> （v1 单次状态 4–9 秒，v2 首次约 2 秒、缓存后 10 毫秒级）；新增 `/api/v1/*`、
-> 看板、逐口开关、自检、审计、令牌；**移除 usbipd 接口**。
+Windows 侧常驻控制服务（`wsl-control.py`，计划任务 `FC-Wsl-Control` 拉起），把原
+`wsl环境部署.bat` / `uart-map.ps1` 的全部开关封装为 HTTP 接口，供 WSL 侧前端直接调用。
+Windows 侧不做页面，前端由 WSL 侧开发。
 
 ## 架构
 
 ```
-WSL 前端 / 技能 ──HTTP(+X-Host-Token)──▶ wsl-control (Windows, 0.0.0.0:8766)
-                                            ├─ 串口桥（Windows 半边 serial_bridge.py）
-                                            ├─ 解析网关 8700（本地子进程）
-                                            └─ 海思诊断服务 8765（计划任务 FC-Diag-Service）
-看板：http://127.0.0.1:8766/
+WSL 前端  ──HTTP──▶  wsl-control.py (Windows, 0.0.0.0:8766, 计划任务常驻)
+                          │ 转调
+                          ▼
+                     uart-map.ps1 -Action xxx -Json
+                          │
+              ┌───────────┼─────────────┐
+              ▼           ▼             ▼
+        usbipd/串口桥   解析网关8700   诊断服务8765
 ```
 
-## 基地址（WSL 内取宿主机 IP）
+## 基地址：如何取 Windows 宿主机 IP（WSL 内执行）
 
 ```bash
-HOST=$(ip route show default | awk '{print $3}')   # NAT 模式
-# mirrored 模式可用 localhost
-TOKEN=$(tr -d '\r\n' < /mnt/c/Users/$(cmd.exe /c "echo %USERNAME%" 2>/dev/null | tr -d '\r')/.wsl-control/token)
+# NAT 模式（默认）：取默认网关 IP
+ip route show default | awk '{print $3}'
+# 或
+grep nameserver /etc/resolv.conf | awk '{print $2}'
 ```
 
-- `localhost:8766` 在 NAT 模式下**不通**，必须用宿主 IP。
-- 从 WSL / 局域网访问**必须带令牌**（回环免令牌）：
-  `-H "X-Host-Token: $TOKEN"`。
+- **`localhost:8766` 在 NAT 模式下不通**，必须用上面取到的宿主 IP。
+- WSL 镜像网络（`networkingMode=mirrored`）模式下可用 `localhost`。
+- 控制服务本身：`http://<宿主IP>:8766`；解析网关 `8700`、诊断服务 `8765` 前端也可直连。
 
 ## 接口一览
 
-### 读
+### GET /health
 
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/health` | 存活探针（免令牌）：`{ok, version, data:{status,config_ok}}` |
-| GET | `/api/v1/caps` | 能力清单：版本、令牌文件、各域动作、端点列表 |
-| GET | `/api/v1/status` | 聚合快照：`meta/host/bridge/gateway/diag/ports` |
-| GET | `/api/v1/ports` | 逐口：`id,com,device,owner,enabled,com_present,bridge.*,conflict` |
-| GET | `/api/v1/coms?fresh=1` | 系统串口扫描：`com,device,mapped_by,free,diag_used`；`fresh=1` 强制重扫（默认走 ≤8s 快照缓存，`cached:true` 表示来自缓存） |
-| GET | `/api/v1/services` | 桥/网关/诊断摘要 |
-| GET | `/api/v1/logs?source=bridge\|gateway-out\|gateway-err\|service&lines=100` | 日志 tail |
-| GET | `/api/v1/audit?lines=50` | 操作审计 |
+服务存活探针。响应：`{"status":"ok","service":"wsl-control","pid":1234,"ps1_exists":true}`
 
-`/api/v1/status` 参数：
+### GET /api/status（前端主数据源）
 
-- `fresh=1`：阻塞刷新（约 2 秒）。
-- `wait=N&since=V`：长轮询，最多 25 秒；快照版本变化或超时返回。
-
-### 写（POST，均记审计）
-
-| 路径 | 作用 |
-|---|---|
-| `/api/v1/services/bridge/{start\|stop\|restart}` | 串口桥（stop = 释放 COM 给 Windows 工具） |
-| `/api/v1/services/gateway/{start\|stop\|restart}` | 解析网关 8700 |
-| `/api/v1/services/diag/{start\|stop\|restart}` | 海思诊断服务 8765 |
-| `/api/v1/ports/{id}/enable\|disable` | 逐口接管/释放（body `{"restart":true}`，默认重启 Windows 桥） |
-| `/api/v1/ports` | **添加映射**：`{"id","windows_com", "label?","baudrate?","parity?","bytesize?","stopbits?","usage?","tcp_port?","control_port?","enabled?"}`；tcp/control 缺省自动挑空闲号（8818+/9818+）；id 重复 → `PORT_EXISTS`，COM 已被映射 → `COM_IN_USE` |
-| `PATCH /api/v1/ports/{id}` | **编辑映射**：label/usage/windows_com/baudrate/bytesize/parity/stopbits/tcp_port/control_port（body `{"restart":true}`）；仅 label/usage 变化不重启桥；未知字段 → `VALIDATION`；仅改 label/usage 返回 `restart_skipped` |
-| `/api/v1/ports/batch` | **一键释放/接管**：`{"action":"enable\|disable","ids":["..."]?,"restart":true}`；一次写回所有 enabled，只重启一次桥；`ids` 缺省 = 全部端口 |
-| `/api/v1/doctor` | 自检（GET/POST 均可） |
-
-### 已移除
-
-| 路径 | 现状 |
-|---|---|
-| `/api/usbipd/map`、`/api/usbipd/restore` | **410 GONE**。串口统一走 Python 桥，不再 attach 到 WSL |
-
-### 响应形状
-
-成功：
-
-```json
-{"ok": true, "service": "wsl-control", "version": "2.1.0", "ts": "...", "data": { }}
-```
-
-失败（HTTP 码同时表达类别）：
-
-```json
-{"ok": false, "error": {"code": "PORT_NOT_FOUND", "message": "桥配置里没有端口：x", "detail": {}}}
-```
-
-| HTTP | code 示例 | 含义 |
-|---|---|---|
-| 401 | `UNAUTHORIZED` | 非回环且未带令牌 |
-| 400 | `VALIDATION` / `CONFIG_PARSE` | 参数不合法 / 桥配置 JSON 损坏 |
-| 404 | `NOT_FOUND` / `PORT_NOT_FOUND` / `LOG_MISSING` | 路径/端口/日志不存在 |
-| 405 | `METHOD_NOT_ALLOWED` | 写动作用了 GET |
-| 409 | `BRIDGE_STOP_FAILED` / `GATEWAY_NOT_READY` / `DIAG_NOT_READY` / `PORT_EXISTS` / `COM_IN_USE` / `TCP_PORT_IN_USE` | 动作失败（未就绪/杀不掉/id、COM、TCP 端口冲突） |
-| 410 | `GONE` | usbipd 接口已移除 |
-| 500 | `INTERNAL` | 服务内部异常 |
-
-## 状态字段（节选）
+聚合四块状态的 JSON，即 `uart-map.ps1 -Action status -Json` 的 `data` 原样透出：
 
 ```jsonc
 {
-  "meta": {"version":"2.1.0","pid":1234,"age_seconds":0.1,"stale":false,"version_no":7},
-  "host": {"coms":[{"com":"COM12","device":"Silicon Labs CP210x..."}],
-           "workbench":{"port":8790,"reachable":true}, "python":"...pythonw.exe"},
-  "bridge": {
-    "windows": {"running":true,"pid":14052,"detected_by":"pid_file|netstat"},
-    "config":  {"path":"\\\\wsl.localhost\\...\\serial_bridge.json","ports":[...],"error":null},
-    "wsl":     {"running":true,"pid":34898,"ports":{...},"config_stale":false}
-  },
-  "gateway": {"port":8700,"running":false,"pid":null,"health":null},
-  "diag":    {"task":"FC-Diag-Service","task_state":"Running","health_ok":true,
-              "health":{"version":"0.3.1"},"state":{"port":"COM8","port_open":true}},
-  "ports":   [{"id":"sta-main","com":"COM18","owner":"serial-bridge","enabled":true,
-               "com_present":true,"bridge":{"client_connected":true},"conflict":false}]
+  "ok": true, "action": "status", "error": null,
+  "data": {
+    "usbipd": {
+      "available": true,                       // usbipd.exe 是否安装
+      "devices": [                              // USB 串口设备（usbipd 视图）
+        {"busid": "4-1", "vidpid": "10c4:ea60", "name": "...(COM4)", "state": "Shared|Attached|Not shared"}
+      ]
+    },
+    "bridge": {                                 // Python 串口桥
+      "windows": {"running": false, "pid": null},   // Windows 桥进程（false = COM 已释放给 Windows）
+      "wsl": {                                  // WSL 侧 supervisor
+        "running": true, "pid": 34898, "error": null,
+        "ports": [                              // 每个映射口
+          {"id":"listener","windows_com":"COM27","client_connected":true,
+           "control_connected":true,"desired_baud":115200,"link":"/run/hplc/serial/listener","enabled":true}
+        ]
+      }
+    },
+    "gateway": {                                // 解析网关 8700
+      "port": 8700, "running": false, "pid": null,
+      "health": {"status":"ok","dll_available":true},   // running 时才有
+      "health_error": null
+    },
+    "diag": {                                   // 诊断服务 8765
+      "task": "FC-Diag-Service", "task_installed": true, "task_state": "Running|Stopped|null",
+      "instances": [{"pid":111,"name":"python.exe"}],
+      "health_ok": true,
+      "health": {"service":"fc-service-8765","version":"0.3.1"},
+      "state": {"port":"COM8","port_open":true,"logged_in":true,"mode":"auto",
+                "start_running":false,"error":null},
+      "warnings": []
+    }
+  }
 }
 ```
 
-## 看板
+> `/api/status` 每次 会临时拉起 powershell 探测（约 2~8 秒），轮询间隔建议 ≥10s；
+> 变更动作的响应里已带对应 block 的最新状态，一般无需额外轮询。
 
-- 地址：`http://127.0.0.1:8766/`（Windows 本机，自动注入令牌）。
-- 从 WSL 打开 `http://<宿主IP>:8766/` 时页面会要求粘贴一次令牌。
-- 内容：服务卡片（启动/停止/重启 + 跳转链接）、串口表（归属/通道/编辑/释放/接管 +
-  「一键接管」「一键释放」「＋添加串口」，一键操作有二次确认）、
-  自检结果、最近操作；每 6 秒自动刷新。
-- 添加/编辑弹窗的 COM 下拉来自 `/api/v1/coms?fresh=1`（已被映射的口在候选里标出），
-  支持手输（设备暂时没插时）；编辑占用中的口会红字提示会断开重连。
+### 变更动作（POST，响应同样为 `{ok, action, error, data:<对应block>}`）
+
+| 方法 | 路径 | 作用 | 典型耗时 |
+|---|---|---|---|
+| POST | `/api/usbipd/map` | 映射所有 Shared 串口到 WSL（usbipd attach + 加载驱动） | 5~30s |
+| POST | `/api/usbipd/restore` | 释放所有 Attached 串口回 Windows | 3~10s |
+| POST | `/api/bridge/start` | 启动 Python 串口桥（WSL supervisor + Windows 桥） | 3~15s |
+| POST | `/api/bridge/stop` | 停止 Windows 桥，**COM 释放给 Windows 工具**（WSL supervisor 保留） | 2~5s |
+| POST | `/api/bridge/toggle` | 桥在跑则停、没跑则起 | 3~15s |
+| POST | `/api/gateway/start` | 启动解析网关（8700） | 3~20s |
+| POST | `/api/gateway/stop` | 停止解析网关 | 1~3s |
+| POST | `/api/diag/start` | 启动诊断服务（8765） | 2~30s |
+| POST | `/api/diag/stop` | 停止诊断服务 | 2~5s |
+| POST | `/api/diag/restart` | 重启诊断服务 | 5~35s |
+| POST | `/api/v1/services/diag/com` | **更换诊断服务串口**：改 FC-Diag-Service 任务 `/TR` 注入 `--com` 并重启 | 5~40s |
+
+- 成功与否看 `ok` 字段：`ok:false` 时 `error` 有中文错误描述（HTTP 仍为 200）。
+- `services/diag/com` 请求体 `{"com":"COM11"}`；目标口必须在系统串口列表里且未被已接管的桥映射占用；
+  返回 `{changed, com, previous, task, stale_mappings, status}`，`stale_mappings` 是仍记录旧口的禁用桥映射。
+- `usbipd/map` 仅对 `state == "Shared"` 的设备生效；设备是 `Not shared` 时需先
+  （管理员 Windows 侧）`usbipd bind`，或改用 Python 串口桥（推荐，无需共享）。
+
+### 查询类（GET，轻量）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/bridge/status` | 只查串口桥（比 /api/status 快） |
+| GET | `/api/diag/status` | 只查诊断服务 |
+| GET | `/api/bridge/log?lines=100` | tail `%USERPROFILE%\.serial-bridge\bridge.log` |
+| GET | `/api/gateway/log?which=out\|err&lines=100` | tail 解析网关日志 `parse_svc.out/err.log` |
+
+### HTTP 状态码约定
+
+| 码 | 含义 |
+|---|---|
+| 200 | 正常返回（业务失败也走 200，看 `ok`/`error`） |
+| 405 | 变更动作用了 GET |
+| 404 | 路径不存在 / 日志文件不存在 |
+| 503 | busy：另一个控制动作执行中（全局互斥），稍后重试 |
+| 502 | uart-map.ps1 输出异常（带 `stdout_tail`/`stderr_tail` 便于排查） |
+| 504 | powershell 执行超时 |
+
+所有响应带 `Access-Control-Allow-Origin: *`（前端页面跨源可直接调）。
+
+## curl 示例（WSL 内）
+
+```bash
+HOST=$(ip route show default | awk '{print $3}')
+
+# 全量状态
+curl -s http://$HOST:8766/api/status | jq
+
+# 串口桥开关
+curl -s -X POST http://$HOST:8766/api/bridge/toggle | jq '.data.bridge'
+
+# 释放串口回 Windows（走 usbipd）
+curl -s -X POST http://$HOST:8766/api/usbipd/restore
+
+# 桥日志
+curl -s "http://$HOST:8766/api/bridge/log?lines=50" | jq -r '.lines[]'
+```
+
+前端 fetch 注意：变更动作请设置足够超时（30~90s），busy(503) 做重试或提示。
 
 ## 服务管理（Windows 侧，管理员）
 
 ```powershell
-schtasks /Run   /TN FC-Wsl-Control
-schtasks /End   /TN FC-Wsl-Control
-schtasks /Query /TN FC-Wsl-Control
+schtasks /Run   /TN FC-Wsl-Control    # 启动
+schtasks /End   /TN FC-Wsl-Control    # 停止
+schtasks /Query /TN FC-Wsl-Control    # 查询
 ```
 
-- 日志：`%USERPROFILE%\.wsl-control\service.log`（2MB × 3 滚动）
-- 审计：`%USERPROFILE%\.wsl-control\audit.jsonl`
-- 配置：`%USERPROFILE%\.wsl-control\settings.json`
-- 令牌：`%USERPROFILE%\.wsl-control\token`
-
-## 迁移提示（v1 → v2）
-
-1. 调用方需带 `X-Host-Token`（非回环）。
-2. `/api/status` 的 `data.usbipd` 字段已删除；改用 `data.ports` 与 `data.host.coms`。
-3. `/api/usbipd/*` 返回 410；串口请走 `/api/v1/services/bridge/*` 与 `/api/v1/ports`。
-4. 逐口开关会重启 **Windows 半边**桥（5–15 秒），WSL 侧 PTY 不中断。
+- 日志：`%USERPROFILE%\.wsl-control\service.log`（2MB x 3 滚动）
+- 登录自启、失败 1 分钟自动重启；改完 `wsl-control.py` 后 `/End` 再 `/Run` 即生效
+- 原 `wsl环境部署.bat` 交互菜单 / `uart-map.ps1 -Action xxx` 手动用法**全部保留**，
+  与接口操作的是同一套逻辑、同一份状态

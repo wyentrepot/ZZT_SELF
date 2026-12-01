@@ -142,9 +142,14 @@ function Start-ParseGateway {
         $script:LastActionError = "未找到 Python: $script:PythonExe"
         return
     }
+    # Start-Process 带重定向时走 UseShellExecute=false，-WindowStyle Hidden 会被
+    # .NET 忽略，python.exe 会弹 cmd 黑框；优先用 venv 的 pythonw.exe（无控制台）静默启动。
+    $pyExe = $script:PythonExe
+    $pyw = Join-Path (Split-Path -Parent $script:PythonExe) 'pythonw.exe'
+    if (Test-Path $pyw) { $pyExe = $pyw }
     $env:PYTHONPATH = "$($script:BuildPlain)\apps;$($script:BuildPlain)\libs"
     Remove-Item $script:GatewayOut, $script:GatewayErr -ErrorAction SilentlyContinue
-    Start-Process -FilePath $script:PythonExe -ArgumentList '-m','parser_service.run' `
+    Start-Process -FilePath $pyExe -ArgumentList '-m','parser_service.run' `
         -WorkingDirectory $script:BuildPlain -WindowStyle Hidden `
         -RedirectStandardOutput $script:GatewayOut -RedirectStandardError $script:GatewayErr
     # 轮询等待就绪（uvicorn + Python.NET + DLL 加载需数秒），最多 20 秒

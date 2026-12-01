@@ -156,6 +156,20 @@
   </form>
 </dialog>
 
+<dialog id="diagComDlg">
+  <form method="dialog">
+    <h3 style="margin:0 0 4px">更换诊断服务串口（海思 8765）</h3>
+    <label>Windows COM 口</label>
+    <select id="dcCom"></select>
+    <div class="hint" id="dcHint"></div>
+    <div class="warnline" id="dcWarn"></div>
+    <div class="actions" style="justify-content:flex-end">
+      <button value="cancel">取消</button>
+      <button value="save" class="primary">换口并重启</button>
+    </div>
+  </form>
+</dialog>
+
 <dialog id="confirmDlg">
   <form method="dialog">
     <h3 style="margin:0 0 8px" id="confirmTitle">确认</h3>
@@ -247,18 +261,23 @@ function renderServices(d){
       level: diagOk ? 'ok' : (diag.task_installed ? 'warn' : 'bad'),
       text: `${esc(diag.task)} · ${esc(diag.task_state || '未安装')}`,
       kv: `${diag.health_ok ? 'health ok · v' + esc((diag.health||{}).version) : '无响应'}` +
-          (diag.state && diag.state.port ? `<br>口 <b>${esc(diag.state.port)}</b> · open=${esc(diag.state.port_open)} · 登录=${esc(diag.state.logged_in)}` : ''),
+          (diag.state && diag.state.port ? `<br>口 <b>${esc(diag.state.port)}</b> · open=${esc(diag.state.port_open)} · 登录=${esc(diag.state.logged_in)}` : '') +
+          (diag.task_com && (!diag.state || diag.state.port !== diag.task_com) ? `<br>任务配置口 ${esc(diag.task_com)}` : '') +
+          (diag.state && diag.state.error ? `<br><span class="muted">${esc(diag.state.error)}</span>` : ''),
       actions: `<button data-svc="diag" data-act="start">启动</button>
                 <button data-svc="diag" data-act="stop" class="danger">停止</button>
                 <button data-svc="diag" data-act="restart">重启</button>
+                <button data-diag-com>换口</button>
                 ${diagUrl() ? `<a class="link" href="${diagUrl()}" target="_blank">打开</a>` : `<span class="muted" title="8765 只监听回环，需在 Windows 本机打开">仅本机可开</span>`}`
     },
     {
       title:'AI 工作台 8790',
       level: wb.reachable ? 'ok' : 'info',
-      text: wb.reachable ? '可达' : '不可达（在 WSL 侧启动）',
-      kv: `Windows→WSL 探活 ${wb.reachable ? '正常' : '失败'}`,
-      actions: wb.reachable ? `<a class="link" href="${svcUrl(8790)}" target="_blank">打开工作台</a>` : '<span class="muted">启动命令见 wb-base §1.2</span>'
+      text: wb.reachable ? '运行中' : '未运行（已停止）',
+      kv: `Windows→WSL 探活 ${wb.reachable ? '正常' : '失败'} · 单元 ${esc(wb.unit || '')}`,
+      actions: `<button data-svc="workbench" data-act="start">启动</button>
+                <button data-svc="workbench" data-act="stop" class="danger">停止</button>
+                <a class="link" href="${svcUrl(8790)}" target="_blank">跳转工作台</a>`
     },
   ];
   $('services').innerHTML = cards.map(c => `
@@ -270,6 +289,9 @@ function renderServices(d){
     </div>`).join('');
   $('services').querySelectorAll('button[data-svc]').forEach(btn => {
     btn.onclick = () => serviceAction(btn.dataset.svc, btn.dataset.act, btn);
+  });
+  $('services').querySelectorAll('button[data-diag-com]').forEach(btn => {
+    btn.onclick = () => openDiagComDlg();
   });
 }
 
@@ -286,7 +308,8 @@ function renderPorts(d){
       'disabled': tag('','已禁用'),
     }[p.owner] || tag('', p.owner);
     const ch = `${p.bridge.client_connected ? '✓' : '—'} / ${p.bridge.control_connected ? '✓' : '—'}`;
-    const op = `<button data-port-edit="${esc(p.id)}">编辑</button>` +
+    const op = (p.owner === 'fc-diag' ? `<button data-diag-com>换口</button>` : '') +
+      `<button data-port-edit="${esc(p.id)}">编辑</button>` +
       (p.enabled
         ? `<button data-port="${esc(p.id)}" data-act="disable" class="danger">释放</button>`
         : `<button data-port="${esc(p.id)}" data-act="enable">接管</button>`);
@@ -296,7 +319,7 @@ function renderPorts(d){
       <td class="muted" style="max-width:260px;overflow:hidden;text-overflow:ellipsis">${esc(p.device || '—')}</td>
       <td>${ownerTag}${p.conflict ? ' ' + tag('bad','冲突') : ''}</td>
       <td>${ch}</td>
-      <td>${esc(p.baud || '')} ${esc(p.parity || '')}</td>
+      <td>${esc(p.rate || '')} ${esc(p.parity || '')}</td>
       <td>${op}</td>
     </tr>`;
   }).join('') || '<tr><td colspan="7" class="muted">无映射</td></tr>';
@@ -305,6 +328,9 @@ function renderPorts(d){
   });
   $('ports').querySelectorAll('button[data-port-edit]').forEach(btn => {
     btn.onclick = () => openPortDlg('edit', btn.dataset.portEdit);
+  });
+  $('ports').querySelectorAll('button[data-diag-com]').forEach(btn => {
+    btn.onclick = () => openDiagComDlg();
   });
 }
 
@@ -339,13 +365,16 @@ async function loadAudit(){
 async function serviceAction(name, act, btn){
   btn.disabled = true;
   const label = {start:'启动', stop:'停止', restart:'重启'}[act] || act;
-  toast(`${label} ${name} …`);
+  const svcName = {bridge:'串口桥', gateway:'解析网关', diag:'诊断服务',
+                   workbench:'AI 工作台'}[name] || name;
+  // 工作台启停走 WSL 的 systemctl，起落约数秒到十几秒
+  toast(`${label}${svcName}${name === 'workbench' ? '（systemctl，约 10s）' : ''} …`);
   try {
     await api(`/api/v1/services/${name}/${act}`, 'POST', {});
-    toast(`${label} ${name} 完成`);
+    toast(`${label}${svcName}完成`);
     await load(true);
   } catch(e){
-    toast(`${label} ${name} 失败：${e.message}`, true);
+    toast(`${label}${svcName}失败：${e.message}`, true);
   } finally {
     btn.disabled = false;
   }
@@ -448,7 +477,7 @@ async function openPortDlg(mode, portId){
     if (p){
       $('pfLabel').value = p.label || '';
       $('pfCom').value = p.com || '';
-      $('pfBaud').value = p.baud || 115200;
+      $('pfBaud').value = p.rate || 115200;
       $('pfParity').value = (p.parity || 'N').toUpperCase();
       $('pfUsage').value = p.usage || '';
       if (p.owner === 'serial-bridge' || p.owner === 'fc-diag'
@@ -536,6 +565,77 @@ $('portDlg').addEventListener('close', async () => {
     await load(true);
   } catch(e){
     toast('保存失败：' + e.message, true);
+  }
+});
+
+/* ===== 诊断服务换口 ===== */
+let diagComIndex = [];
+function updateDiagComNote(){
+  const com = $('dcCom').value.trim().toUpperCase();
+  if (!com) { $('dcWarn').style.display = 'none'; return; }
+  const hit = diagComIndex.find(c => c.com === com);
+  if (hit && hit.mapped_by){
+    $('dcWarn').textContent = `COM ${com} 已被串口桥映射「${hit.mapped_by}」接管，换口会被拒绝；请先释放它或换一个口。`;
+    $('dcWarn').style.display = 'block';
+  } else if (!hit){
+    $('dcWarn').textContent = `COM ${com} 不在系统串口列表里（设备没插？），诊断服务会打不开该口。`;
+    $('dcWarn').style.display = 'block';
+  } else {
+    $('dcWarn').style.display = 'none';
+  }
+}
+function fillDiagComOptions(cur){
+  const curUp = (cur || '').trim().toUpperCase();
+  const scan = diagComIndex.map(c => {
+    const curMark = c.com === curUp ? '（当前）' : '';
+    const taken = (c.mapped_by && c.com !== curUp) ? ` · 已被 ${c.mapped_by} 接管` : '';
+    return `<option value="${esc(c.com)}">${esc(c.com)}${curMark} ${esc(c.device || '')}${taken}</option>`;
+  });
+  const curInScan = scan.length && diagComIndex.some(c => c.com === curUp);
+  let head = [];
+  if (!scan.length){
+    head = curUp ? [`<option value="${esc(curUp)}">${esc(curUp)}（当前）</option>`]
+                 : ['<option value="">— 系统未扫描到串口 —</option>'];
+  } else {
+    if (!curUp) head = ['<option value="">— 选择 COM —</option>'];
+    else if (!curInScan) head = [`<option value="${esc(curUp)}">${esc(curUp)}（当前 · 系统未扫描到）</option>`];
+  }
+  $('dcCom').innerHTML = head.concat(scan).join('');
+  if (curUp) $('dcCom').value = curUp;
+  updateDiagComNote();
+}
+async function openDiagComDlg(){
+  const diag = (lastStatus && lastStatus.diag) || {};
+  const cur = diag.task_com || (diag.state && diag.state.port) || '';
+  diagComIndex = [];
+  $('dcHint').textContent = cur
+    ? `当前口 ${cur}。换口会停止诊断服务 → 修改计划任务参数 → 重启（约 5–15s），SRP 需重新登录。`
+    : '未读到当前口（服务未运行？），请从扫描列表选择。';
+  $('dcWarn').style.display = 'none';
+  fillDiagComOptions(cur);
+  $('diagComDlg').showModal();
+  try {
+    const d = await api('/api/v1/coms?fresh=1');
+    diagComIndex = d.coms || [];
+    fillDiagComOptions(cur);
+  } catch(e){}
+}
+$('dcCom').addEventListener('change', updateDiagComNote);
+$('dcCom').addEventListener('input', updateDiagComNote);
+$('diagComDlg').addEventListener('close', async () => {
+  if ($('diagComDlg').returnValue !== 'save') return;
+  const com = $('dcCom').value.trim().toUpperCase();
+  if (!/^COM\d+$/i.test(com)){ toast('COM 口需形如 COM12', true); return; }
+  toast(`换口到 ${com}（诊断服务重启中）…`);
+  try {
+    const r = await api('/api/v1/services/diag/com', 'POST', {com});
+    toast(`换口成功：诊断服务现用 ${r.com}` +
+          (r.previous ? `（原 ${r.previous}）` : '') +
+          ((r.synced_mappings || []).length ? `；已同步禁用映射 ${r.synced_mappings.join(', ')}` : '') +
+          ((r.sync_failed || []).length ? `；同步失败：${r.sync_failed.join('; ')}` : ''));
+    await load(true);
+  } catch(e){
+    toast('换口失败：' + e.message, true);
   }
 });
 
