@@ -134,11 +134,11 @@ BASE_CONFIG = {
 }
 
 
-def make_agent(tmp: Path, clock=None, status_ports=None):
+def make_agent(tmp: Path, clock=None, status_ports=None, supervisor="serial_bridge"):
     host = FakeHost()
     settings = wc.deep_merge(wc.DEFAULT_SETTINGS, {
         "wsl": {"distro": "TestDistro", "repo": "/repo"},
-        "bridge": {"start_timeout_seconds": 2},
+        "bridge": {"start_timeout_seconds": 2, "supervisor": supervisor},
         "gateway": {"port": 8700, "build_plain": str(tmp / "bp"),
                     "python": str(tmp / "python.exe")},
         "diag": {"task": "FC-Diag-Service", "port": 8765, "start_timeout_seconds": 2},
@@ -587,6 +587,111 @@ class TestPortConfigCrud(unittest.TestCase):
             cached = agent.coms_view(fresh=False)
             self.assertTrue(cached["cached"])
             self.assertTrue(cached["scanned_at"])
+
+
+class TestSupervisorMode(unittest.TestCase):
+    """新模型：Windows 侧代理在 8766 进程内，起停只动 WSL supervisor。"""
+
+    def test_ctl_start_runs_one_command_and_spawns_nothing(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            agent, host = make_agent(Path(tmp), supervisor="serial_ctl")
+            before = len(host.runs)
+            result = agent.service_start("bridge")
+            self.assertTrue(result["started"])
+            self.assertEqual(result["mode"], "serial_ctl")
+            self.assertEqual(len(host.runs) - before, 1)   # 只拉起 supervisor
+            self.assertEqual(host.spawned, [])             # 不再拉 pythonw 桥
+            joined = " ".join(host.runs[-1])
+            self.assertIn("serial_ctl.py", joined)
+            self.assertIn("start", joined)
+
+    def test_ctl_stop_calls_supervisor_stop(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            agent, host = make_agent(Path(tmp), supervisor="serial_ctl")
+            result = agent.service_stop("bridge")
+            self.assertTrue(result["stopped"])
+            joined = " ".join(host.runs[-1])
+            self.assertIn("serial_ctl.py", joined)
+            self.assertIn("stop", joined)
+
+    def test_disable_port_blocks_com_and_skips_restart(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            agent, host = make_agent(Path(tmp), supervisor="serial_ctl")
+            calls = []
+
+            class FakeAgentModule:
+                @staticmethod
+                def dispatch(serial_agent, method, path, body, client):
+                    calls.append((method, path, dict(body), client))
+                    return 200, {"contract_version": 1, "blocked": True}
+
+            original = wc.agent_dispatch
+            try:
+                wc.agent_dispatch = FakeAgentModule.dispatch
+                agent.serial_agent = object()
+                before = len(host.runs)
+                result = agent.set_port_enabled("cco-main", False, restart=True)
+                self.assertFalse(result["restarted"])          # 不再整桥重启
+                self.assertEqual(len(host.runs), before)        # 一条 wsl.exe 都没跑
+                self.assertEqual(calls[-1][1], "/api/v1/agent/block")
+                self.assertEqual(calls[-1][2]["com"], "COM12")
+                self.assertEqual(calls[-1][3], "127.0.0.1")
+            finally:
+                wc.agent_dispatch = original
+
+    def test_enable_port_unblocks_com(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            agent, _host = make_agent(Path(tmp), supervisor="serial_ctl")
+            calls = []
+
+            class FakeAgentModule:
+                @staticmethod
+                def dispatch(serial_agent, method, path, body, client):
+                    calls.append((path, dict(body)))
+                    return 200, {"contract_version": 1, "blocked": False}
+
+            original = wc.agent_dispatch
+            try:
+                wc.agent_dispatch = FakeAgentModule.dispatch
+                agent.serial_agent = object()
+                agent.set_port_enabled("factory", True, restart=True)
+                self.assertEqual(calls[-1][0], "/api/v1/agent/unblock")
+            finally:
+                wc.agent_dispatch = original
+
+    def test_agent_call_without_module_raises_unavailable(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            agent, _host = make_agent(Path(tmp))
+            agent.serial_agent = None
+            with self.assertRaises(wc.HostError) as ctx:
+                agent.agent_call("GET", "/api/v1/agent/ports", {}, "127.0.0.1")
+            self.assertEqual(ctx.exception.code, "AGENT_UNAVAILABLE")
+
+    def test_agent_call_maps_error_code_to_host_error(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            agent, _host = make_agent(Path(tmp))
+
+            class FakeAgentModule:
+                @staticmethod
+                def dispatch(serial_agent, method, path, body, client):
+                    return 403, {"ok": False,
+                                 "error": {"code": "FORBIDDEN", "message": "no", "detail": None}}
+
+            original = wc.agent_dispatch
+            try:
+                wc.agent_dispatch = FakeAgentModule.dispatch
+                agent.serial_agent = object()
+                with self.assertRaises(wc.HostError) as ctx:
+                    agent.agent_call("POST", "/api/v1/agent/block", {}, "172.25.1.169")
+                self.assertEqual(ctx.exception.code, "FORBIDDEN")
+            finally:
+                wc.agent_dispatch = original
 
 
 class TestDoctorAndLogs(unittest.TestCase):

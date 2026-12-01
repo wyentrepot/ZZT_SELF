@@ -41,8 +41,16 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 SERVICE = "wsl-control"
+
+# 串口代理（与宿主同目录部署）。缺失时 /api/v1/agent/* 返回 503，
+# 老的双端桥路径仍然可用——切流阶段靠这个保证可回滚。
+try:
+    from serial_agent_win import SerialAgent, dispatch as agent_dispatch  # noqa: PLC0415
+except Exception:  # noqa: BLE001
+    SerialAgent = None
+    agent_dispatch = None
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 HOME = os.environ.get("USERPROFILE") or os.path.expanduser("~")
@@ -67,6 +75,8 @@ DEFAULT_SETTINGS = {
     },
     "bridge": {
         "script_rel": "skills/share/serial-bridge/scripts/serial_bridge.py",
+        "ctl_rel": "skills/share/serial-bridge/scripts/serial_ctl.py",
+        "supervisor": "serial_ctl",
         "config_rel": "config/serial_bridge.json",
         "status_unc": r"\\wsl.localhost\{distro}\run\hplc\serial\status.json",
         "pid_file": "%USERPROFILE%\\.serial-bridge\\bridge.pid",
@@ -459,6 +469,7 @@ class HostAgent:
         self._lock = threading.Lock()
         self._refresh_lock = threading.Lock()
         self._cond = threading.Condition()
+        self.serial_agent = SerialAgent(RUN_DIR) if SerialAgent else None
         self._action_locks = {
             "bridge": threading.Lock(),
             "gateway": threading.Lock(),
@@ -473,17 +484,34 @@ class HostAgent:
         repo = self.settings["wsl"]["repo"].strip("/").replace("/", "\\")
         return "\\\\wsl.localhost\\%s\\%s" % (distro, repo)
 
-    def _bridge_cmd(self, action: str) -> list:
-        """在 WSL 里跑桥脚本的 wsl.exe 命令行。
+    def _supervisor_mode(self) -> str:
+        """serial_ctl（新，逐口动态）或 serial_bridge（老双端桥，回滚用）。"""
+        return str(self.settings["bridge"].get("supervisor") or "serial_ctl")
 
-        脚本与配置的相对路径取自 settings.bridge（script_rel/config_rel），
-        不在这里写死——桥搬进 skills/share/serial-bridge/ 后只改设置一处。
+    def _bridge_cmd(self, action: str) -> list:
+        """在 WSL 里启停 supervisor 的 wsl.exe 命令行。
+
+        新模型跑 serial_ctl.py（逐口打开，不重启整桥）；老模型跑 serial_bridge.py。
+        脚本路径取自 settings.bridge，不在这里写死。
         """
         cfg = self.settings["bridge"]
-        inner = "cd %s && python3 %s %s --config %s" % (
-            self.settings["wsl"]["repo"], cfg["script_rel"], action, cfg["config_rel"])
-        return ["wsl.exe", "-d", self.settings["wsl"]["distro"], "-u", "root", "-e",
-                "bash", "-lc", inner]
+        repo = self.settings["wsl"]["repo"]
+        distro = self.settings["wsl"]["distro"]
+        starting = "start" in action
+        if self._supervisor_mode() == "serial_ctl":
+            script = cfg.get("ctl_rel") or "skills/share/serial-bridge/scripts/serial_ctl.py"
+            if starting:
+                # 常驻进程：nohup 脱手，wsl.exe 立刻返回
+                inner = ("cd %s && nohup python3 %s start --config %s "
+                         ">/dev/null 2>&1 & sleep 1; echo launched"
+                         % (repo, script, cfg["config_rel"]))
+            else:
+                inner = "cd %s && python3 %s stop" % (repo, script)
+        else:
+            script = cfg["script_rel"]
+            inner = "cd %s && python3 %s %s --config %s" % (
+                repo, script, action, cfg["config_rel"])
+        return ["wsl.exe", "-d", distro, "-u", "root", "-e", "bash", "-lc", inner]
 
     def bridge_script(self) -> str:
         return self._wsl_unc() + "\\" + self.settings["bridge"]["script_rel"].replace("/", "\\")
@@ -868,8 +896,41 @@ class HostAgent:
         finally:
             self.invalidate()
 
+    def agent_call(self, method: str, path: str, body: dict, client_addr: str) -> dict:
+        """转给串口代理模块；失败抛 HostError（错误码与契约一致）。"""
+        if agent_dispatch is None or self.serial_agent is None:
+            raise HostError("AGENT_UNAVAILABLE",
+                            "串口代理模块未部署（serial_agent_win.py 需与宿主同目录）")
+        status, payload = agent_dispatch(self.serial_agent, method, path, body, client_addr)
+        if status != 200:
+            err = (payload or {}).get("error") or {}
+            raise HostError(err.get("code") or "AGENT_ERROR",
+                            err.get("message") or "代理调用失败",
+                            {"http": status, "detail": err.get("detail")})
+        return payload
+
+    def _bridge_start_ctl(self) -> dict:
+        """serial_ctl 模型：Windows 侧就是本进程里的代理，只需拉起 WSL supervisor。"""
+        self.host.run(self._bridge_cmd("wsl start"), timeout=20)
+        deadline = self.clock() + float(self.settings["bridge"]["start_timeout_seconds"])
+        wanted = [p for p in self.bridge_config_state()["ports"] if p.get("enabled")]
+        st = self.bridge_status()
+        while self.clock() < deadline:
+            st = self.bridge_status()
+            ports = st["wsl"].get("ports") or {}
+            if wanted and all((ports.get(p["id"]) or {}).get("client_connected") for p in wanted):
+                return {"started": True, "mode": "serial_ctl", "status": st}
+            time.sleep(0.5)
+        ports = st["wsl"].get("ports") or {}
+        pending = [p["id"] for p in wanted
+                   if not (ports.get(p["id"]) or {}).get("client_connected")]
+        return {"started": True, "mode": "serial_ctl", "status": st,
+                "warning": ("端口未连上：%s" % ", ".join(pending)) if pending else None}
+
     def _bridge_start(self) -> dict:
         with self._action_locks["bridge"]:
+            if self._supervisor_mode() == "serial_ctl":
+                return self._bridge_start_ctl()
             pid = self.bridge_status()["windows"]["pid"]
             if pid:
                 return {"started": False, "already_running": True, "windows_pid": pid,
@@ -911,6 +972,9 @@ class HostAgent:
 
     def _bridge_stop(self) -> dict:
         with self._action_locks["bridge"]:
+            if self._supervisor_mode() == "serial_ctl":
+                self.host.run(self._bridge_cmd("wsl stop"), timeout=20)
+                return {"stopped": True, "mode": "serial_ctl", "status": self.bridge_status()}
             pid = self.bridge_status()["windows"]["pid"]
             if not pid:
                 try:
@@ -1145,8 +1209,14 @@ class HostAgent:
 
     # ---- 逐口开关 ----
     def _restart_bridge_chain(self) -> dict:
-        """配置变更后的统一重启链：停 Windows 桥（释放 COM）→ 重启 WSL supervisor
-        （重读配置）→ 起桥。"""
+        """配置变更后的统一重启链。
+
+        serial_ctl 模型：supervisor 每 1s 看配置 mtime，改文件就够，其余口不中断。
+        serial_bridge 模型（回滚）：停 Windows 桥 → 重启 supervisor → 起桥。
+        """
+        if self._supervisor_mode() == "serial_ctl":
+            return {"restarted": False, "mode": "serial_ctl",
+                    "note": "serial_ctl 按 mtime 热重载，无需重启"}
         try:
             self._bridge_stop()
         except HostError as exc:
@@ -1193,11 +1263,37 @@ class HostAgent:
             result = {"changed": True, "port": port_id, "enabled": bool(enabled),
                       "restarted": False, "backup": backup}
             if restart:
-                self._restart_bridge_chain()
-                result["restarted"] = True
+                chain = self._restart_bridge_chain()
+                # 老模型的重启链返回起桥结果（没有 restarted 键），跑了就算重启过
+                result["restarted"] = bool(chain.get("restarted", True))
+                if self._supervisor_mode() == "serial_ctl":
+                    # 释放并禁用 = 写禁用表（人工否决）；允许接管 = 解禁
+                    result["blocked"] = self._sync_blocked_state(
+                        target[0].get("windows_com"), bool(enabled), port_id)
             self.invalidate()
             result["status"] = self.bridge_status()
             return result
+
+    def _sync_blocked_state(self, com, enabled: bool, port_id: str) -> dict:
+        """把 8766 的逐口开关翻译成代理的禁用表动作。
+
+        禁用（释放给 Windows 工具）= 先落盘禁用再关 COM，WSL 下一轮看到 blocked 就拆会话，
+        之后它再 open 一律 409；启用 = 解禁，等 WSL 自己接管。
+        """
+        com = str(com or "").strip().upper()
+        if not com:
+            return {"synced": False, "reason": "端口没有 windows_com"}
+        try:
+            if enabled:
+                self.agent_call("POST", "/api/v1/agent/unblock", {"com": com}, "127.0.0.1")
+                return {"synced": True, "action": "unblock", "com": com}
+            self.agent_call("POST", "/api/v1/agent/block",
+                            {"com": com, "reason": "8766 释放并禁用（端口 %s）" % port_id},
+                            "127.0.0.1")
+            return {"synced": True, "action": "block", "com": com}
+        except HostError as exc:
+            logging.warning("同步禁用表失败（%s）：%s", com, exc.message)
+            return {"synced": False, "com": com, "error": exc.code}
 
     def set_port_baud(self, port_id: str, baudrate: int) -> dict:
         """热改波特率：只动这一个口，不重启全局桥。
@@ -1840,6 +1936,20 @@ class ControlHandler(BaseHTTPRequestHandler):
         self._cors()
         self.end_headers()
 
+    AGENT_HTTP = {"COM_BLOCKED": 409, "COM_BUSY": 409, "COM_ABSENT": 404,
+                  "HANDLE_INVALID": 404, "FORBIDDEN": 403, "BAD_PARAMS": 400,
+                  "CONTRACT_VERSION_MISMATCH": 409, "AGENT_UNAVAILABLE": 503}
+
+    def _handle_agent(self, method: str, path: str) -> None:
+        """串口代理端点：契约见 skills/share/serial-bridge/contract/contract.json。"""
+        client = self.client_address[0] if self.client_address else ""
+        try:
+            payload = self.agent.agent_call(method, path, self._body(), client)
+        except HostError as exc:
+            self._err(self.AGENT_HTTP.get(exc.code, 500), exc)
+            return
+        self._ok(payload)
+
     def do_GET(self):  # noqa: N802
         self._route("GET")
 
@@ -1864,6 +1974,9 @@ class ControlHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             if not self._require_auth():
+                return
+            if path.startswith("/api/v1/agent/"):
+                self._handle_agent(method, path)
                 return
             if path.startswith("/api/usbipd"):
                 self._err(410, HostError(
