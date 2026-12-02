@@ -117,6 +117,9 @@ def _load_bridge_config(path: Path) -> tuple[dict[str, Any] | None, str]:
             "parity": str(item.get("parity", "N")).strip().upper(),
             "stopbits": stopbits,
             "enabled": bool(item.get("enabled", True)),
+            # 台架口标注（2026-11-30）：是否参与用例库台架就绪门禁。缺省 True 保守兼容
+            # 旧配置（未标注 = 原全量口径）；不标注的口不会被静默排除出门禁。
+            "bench": bool(item.get("bench", True)),
         })
     return {
         "path": str(path),
@@ -398,6 +401,8 @@ def _port_status(port: dict[str, Any], config: dict[str, Any],
         "id": port["id"],
         "label": port["label"],
         "enabled": port.get("enabled", True),
+        # 台架口标注（是否参与用例库台架就绪门禁），cases_api / 前端按它收窄就绪口径
+        "bench": bool(port.get("bench", True)),
         "windows_com": port["windows_com"],
         "tcp_port": port["tcp_port"],
         "control_port": int(live.get("control_port") or (port["tcp_port"] + 1000)),

@@ -97,6 +97,8 @@ def test_status_reports_channel_and_workbench_ready(bridge):
     port = body["ports"][0]
     assert port["channel_ok"] is True
     assert port["workbench_ready"] is True
+    # 台架口标注（2026-11-30）：配置未标注 → 缺省 True（保守，不静默放宽门禁）
+    assert port["bench"] is True
     assert port["pts"] == bridge["pts"]
     assert port["mapping"]["matches_bridge_link"] is True
     assert port["mapping"]["parity_ok"] is True
@@ -214,3 +216,34 @@ def test_missing_bridge_config_degrades(tmp_path):
     body = TestClient(app).get("/api/serial-bridge/status").json()
     assert body["ok"] is False
     assert "不存在" in body["config_error"]
+
+
+def test_status_echoes_bench_flag_missing_defaults_true(tmp_path):
+    """桥配置的 bench 标注回显到 status（2026-11-30）：显式 False 原样透传，未标注缺省 True。"""
+    config = _write(tmp_path / "serial_bridge.json", {
+        "version": 1,
+        "windows": {"host": "127.0.0.1", "reconnect_seconds": 1.0},
+        "wsl": {
+            "listen_host": "127.0.0.1",
+            "link_dir": str(tmp_path / "serial"),
+            "status_file": str(tmp_path / "serial" / "status.json"),
+        },
+        "ports": [
+            {"id": "listener", "label": "侦听台", "windows_com": "COM24",
+             "tcp_port": 18824, "baudrate": 115200, "bytesize": 8,
+             "parity": "E", "stopbits": 1, "enabled": True, "bench": False},
+            {"id": "sta-main", "label": "STA", "windows_com": "COM18",
+             "tcp_port": 18818, "baudrate": 115200, "bytesize": 8,
+             "parity": "N", "stopbits": 1, "enabled": True},
+        ],
+    })
+    mapping = _write(tmp_path / "serial_ports.json", {"version": 1, "ports": []})
+    app = FastAPI()
+    app.include_router(create_serial_bridge_router(
+        config_path=config, mapping_config_path=mapping,
+    ))
+    body = TestClient(app).get("/api/serial-bridge/status").json()
+    assert body["config_error"] == ""
+    by_id = {port["id"]: port for port in body["ports"]}
+    assert by_id["listener"]["bench"] is False   # 显式 bench=false：非台架口
+    assert by_id["sta-main"]["bench"] is True    # 未标注：缺省 True（保守）

@@ -801,6 +801,73 @@ def test_default_bridge_snapshot_provider_reads_real_serial_bridge_config():
     assert "supervisor" in snapshot
 
 
+def _bridge_snapshot_with_non_bench() -> dict:
+    """假快照：5 个台架口全 usable + 2 个非台架口（bench=false）不可用。
+
+    对应现场（2026-11-30）：桥上 ecu-biz/hs-diag 等用例库不用的口挂着
+    「Windows 侧数据通道未连接」，不该拖死台架就绪。
+    """
+    snapshot = _bridge_snapshot()
+    snapshot["ports"] = snapshot["ports"] + [
+        {
+            "id": "ecu-biz", "label": "ECU 业务口", "enabled": True, "bench": False,
+            "windows_com": "COM90", "link": "/tmp/fake-ecu-biz",
+            "mapping": {"mapping_id": "ecu-biz", "enabled": True},
+            "channel_ok": False, "workbench_ready": False, "usable": False,
+            "errors": ["Windows 侧数据通道未连接（检查 serial_bridge.py windows）"],
+            "warnings": [],
+        },
+        {
+            "id": "hs-diag", "label": "海思诊断口", "enabled": True, "bench": False,
+            "windows_com": "COM91", "link": "/tmp/fake-hs-diag",
+            "mapping": {"mapping_id": "hs-diag", "enabled": True},
+            "channel_ok": False, "workbench_ready": False, "usable": False,
+            "errors": ["wsl_bridge 未运行（python3 skills/share/serial-bridge/scripts/serial_bridge.py wsl start）"],
+            "warnings": [],
+        },
+    ]
+    return snapshot
+
+
+def test_bench_gate_ignores_unusable_non_bench_ports(tmp_path, fake_root):
+    """门禁收窄（2026-11-30）：非台架口（bench=false）不可用 ≠ 台架未就绪。
+
+    台架口（listener/sta-main/cco-main/simeter/simcon）全 usable 即 ``ports_ok``；
+    非台架口照常出现在口列表里（带 bench=false），但不进 ``ports_grey``。
+    """
+    _reset_calls()
+    _ensure_registered()
+    client = _make_client(tmp_path, fake_root, provider=_bridge_snapshot_with_non_bench)
+    bench = client.get("/api/cases/bench?refresh=1").json()
+    assert bench["ports_ok"] is True
+    by_id = {port["port_id"]: port for port in bench["ports"]}
+    assert by_id["ecu-biz"]["bench"] is False and by_id["ecu-biz"]["usable"] is False
+    assert by_id["hs-diag"]["bench"] is False and by_id["hs-diag"]["usable"] is False
+    assert all(by_id[port_id]["usable"] for port_id in _BENCH_PORT_IDS)
+
+
+def test_bench_gate_blocks_on_unusable_bench_port_and_ports_grey(tmp_path, fake_root):
+    """台架口不可用仍判 ports_ok=false；ports_grey 只点名台架口（模型属性）。"""
+    _reset_calls()
+    _ensure_registered()
+
+    def provider() -> dict:
+        snapshot = _bridge_snapshot_with_non_bench()
+        snapshot["ports"][2]["usable"] = False  # cco-main：台架口挂了
+        snapshot["ports"][2]["errors"] = ["桥接软链不存在或目标不是字符设备"]
+        return snapshot
+
+    service = CasesService(
+        tmp_path / "storage",
+        data_dir=fake_root,
+        register_domain=False,
+        bridge_snapshot_provider=provider,
+    )
+    snapshot = service.bench()
+    assert snapshot.ports_ok is False
+    assert snapshot.ports_grey == ["cco-main"]  # ecu-biz/hs-diag 不进置灰名单
+
+
 def test_bench_snapshot_reports_unreadable_bridge_but_keeps_facts(tmp_path, fake_root):
     """桥状态读不到 → 如实报错、口列表为空，但事实三态照给（不整页 500）。
 

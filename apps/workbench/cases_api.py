@@ -419,6 +419,10 @@ class BenchPortView(BaseModel):
     port_id: str = ""
     label: str = ""
     enabled: bool = True
+    #: 台架口标注（桥配置 ``bench``，缺省 True）：是否参与用例库台架就绪门禁。
+    #: 非台架口（如已废弃的 ecu-biz/ecu-mgmt、纯诊断口 hs-diag/hs-log）照常显示状态，
+    #: 但不可用**不算**台架未就绪（2026-11-30：门禁从「全部启用口」收窄到「台架口」）。
+    bench: bool = True
     usable: bool = False
     channel_ok: bool = False
     workbench_ready: bool = False
@@ -443,11 +447,16 @@ class BenchFactView(BaseModel):
 class BenchSnapshot(BaseModel):
     """``GET /api/cases/bench``：台架就绪快照 = 逻辑口可用性 + 全部事实三态（D2-8）。
 
-    ``ready`` = **启用口全 usable** 且 **用例库真正需要的事实（全库用例 ``needs`` 的并集）
-    全 yes**。它回答的是「这套用例在这台架上有几成能跑」，**不是**「每个事实都绿」——
-    ``archive.contains`` / ``nwk.*`` / ``sta.meter_addr_known`` 这类**信息性事实**为
-    ``unknown`` 不影响 ``ready``（真机回归：它们在学习态/未注入能力时恒 unknown，若算进
-    门禁会让 UI 无谓置灰）。
+    ``ready`` = **启用台架口（enabled ∧ bench）全 usable** 且 **用例库真正需要的事实
+    （全库用例 ``needs`` 的并集）全 yes**。它回答的是「这套用例在这台架上有几成能跑」，
+    **不是**「每个事实都绿」——``archive.contains`` / ``nwk.*`` / ``sta.meter_addr_known``
+    这类**信息性事实**为 ``unknown`` 不影响 ``ready``（真机回归：它们在学习态/未注入能力
+    时恒 unknown，若算进门禁会让 UI 无谓置灰）。
+
+    口侧同理收窄（2026-11-30）：桥上非台架口（``bench=false``，如已废弃的 ecu-*、纯
+    诊断口 hs-diag/hs-log）照常展示状态，但**不参与** ``ready``/``ports_ok``/``ports_grey``
+    ——自动测试不用的口挂了不该把运行按钮置灰。旧快照没带 ``bench`` 字段时缺省 True，
+    保守维持旧全量口径。
 
     真正的「这一轮能不能跑」仍由 ``POST /api/cases/run`` 的按需预检回答（只看**所选用例**
     ``needs`` 的并集）；``unmet_required`` 给出按库口径缺哪几条。
@@ -487,9 +496,9 @@ class BenchSnapshot(BaseModel):
 
     @property
     def ports_grey(self) -> list[str]:
-        """不可用的逻辑口名（UI 置灰 + 给原因用）。"""
+        """不可用的**台架口**名（UI 置灰 + 给原因用）；非台架口不参与门禁。"""
         return [port.mapping_id or port.port_id for port in self.ports
-                if port.enabled and not port.usable]
+                if port.enabled and port.bench and not port.usable]
 
 
 class RunRecordView(BaseModel):
@@ -1654,8 +1663,9 @@ class CasesService:
     def bench(self, *, base_url: str = "", base_source: str = "none") -> BenchSnapshot:
         """台架就绪快照 = 逻辑口可用性（``/api/serial-bridge/status``）+ 全部事实三态。
 
-        不写死端口：口清单与 ``usable`` 全部来自桥配置/状态；数量随配置变（台架上是 5 个
-        启用口）。事实探测有 ``PREFLIGHT_BUDGET_S`` 预算，超预算的事实如实记 ``unknown``
+        不写死端口：口清单与 ``usable`` 全部来自桥配置/状态；数量随配置变。门禁只看
+        **台架口**（桥配置 ``bench=true`` 且启用；2026-11-30 收窄，非台架口挂了不影响
+        就绪）。事实探测有 ``PREFLIGHT_BUDGET_S`` 预算，超预算的事实如实记 ``unknown``
         （「没验出来」不是「就绪」）。
         """
         started = time.monotonic()
@@ -1663,7 +1673,12 @@ class CasesService:
         ports = self._bench_ports(snapshot)
         enabled = [port for port in ports if port.enabled]
         ports_usable = sum(1 for port in enabled if port.usable)
-        ports_ok = bool(enabled) and ports_usable == len(enabled)
+        # 门禁收窄（2026-11-30）：只看**台架口**（enabled ∧ bench）。桥上还有纯诊断口 /
+        # 已废弃环境口（hs-diag、ecu-* 等），它们挂不挂与用例库无关，不能再拖死就绪判定。
+        # 事实侧早就是 needs 并集口径，串口侧此番对齐。未标注 bench 的旧快照缺省参与
+        # （保守，不因字段缺失静默放宽门禁）。
+        gating = [port for port in enabled if port.bench]
+        ports_ok = bool(gating) and all(port.usable for port in gating)
         bundle = self.bundle()  # 一次请求只装一次声明（口快照与事实三态共用）
         #: 用例库真正需要的事实（全库用例 needs 并集）：只有它们参与 ready/facts_ok；
         #: 横幅慢修（2026-11-25）：这份清单同时交给 _bench_facts 做**闸门事实优先**探测
@@ -1779,6 +1794,8 @@ class CasesService:
         ports = self._bench_ports(snapshot)
         enabled = [port for port in ports if port.enabled]
         ports_usable = sum(1 for port in enabled if port.usable)
+        # 与 bench() 同口径：占位快照的门禁也只看台架口（enabled ∧ bench）
+        gating = [port for port in enabled if port.bench]
         bundle = self.bundle()  # 1-4ms：拿事实清单与 needs 并集，facts 全标「检测中」
         required_facts: list[str] = []
         for case in getattr(bundle, "cases", []) or []:
@@ -1799,7 +1816,7 @@ class CasesService:
         supervisor = (snapshot or {}).get("supervisor")
         return BenchSnapshot(
             ready=False,
-            ports_ok=bool(enabled) and ports_usable == len(enabled),
+            ports_ok=bool(gating) and all(port.usable for port in gating),
             facts_ok=False,
             required_facts=required_facts,
             unmet_required={},
@@ -1882,6 +1899,7 @@ class CasesService:
                     port_id=str(raw.get("id") or ""),
                     label=str(raw.get("label") or ""),
                     enabled=bool(raw.get("enabled", True)),
+                    bench=bool(raw.get("bench", True)),
                     usable=bool(raw.get("usable")),
                     channel_ok=bool(raw.get("channel_ok")),
                     workbench_ready=bool(raw.get("workbench_ready")),

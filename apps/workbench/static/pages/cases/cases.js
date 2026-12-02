@@ -155,6 +155,9 @@
           id: String(port.id || port.port_id || port.mapping_id || port.name || ""),
           // enabled=false 的口（如 ecu-biz/ecu-mgmt）本就不参与台架，不能被算成「不可用」
           enabled: port.enabled !== false,
+          // 台架口标注（2026-11-30）：bench=false 的口不参与就绪判定；后端没给字段时
+          // 缺省 true——不瞎猜，保持旧全量口径（同 required_facts 的兼容规则）
+          bench: port.bench !== false,
           usable: port.usable === true,
           errors: arr(port.errors).map(String),
           // 逻辑口对应的 Windows COM 号（横幅芯片展示「名 COM号」，同 Demo 口径）
@@ -391,6 +394,7 @@
     var raw = [];       // 开发者详情：技术细节原样保留
     S.benchPorts.forEach(function (port) {
       if (port.enabled === false) return;   // 已禁用口不参与就绪判定
+      if (port.bench === false) return;     // 非台架口（如 hs-diag/ecu-*）挂了不拖死就绪
       if (port.usable) return;
       var detail = port.errors.join("；");
       raw.push("端口 " + port.id + "：不可用" + (detail ? "；" + detail : ""));
@@ -561,6 +565,13 @@
             // 已停用口（如 ecu-biz/ecu-mgmt）不参与就绪判定：中性灰芯片，不算「不可用」
             return '<span class="port" title="已停用，不参与台架就绪判定"><span class="dot"></span>' +
               name + "（停用）</span>";
+          }
+          if (port.bench === false) {
+            // 非台架口（桥配置 bench=false）：照常显示状态，但不参与台架就绪判定
+            return '<span class="port' + (port.usable ? "" : " off") +
+              '" title="非台架口（bench=false），不参与台架就绪判定' +
+              (port.errors.length ? "；" + esc(port.errors.join("；")) : "") + '">' +
+              '<span class="dot"></span>' + name + "（非台架口）</span>";
           }
           return '<span class="port ' + (port.usable ? "on" : "off") + '" title="' +
             esc(port.errors.length ? port.errors.join("；") : (port.usable ? "可用" : "不可用")) + '">' +

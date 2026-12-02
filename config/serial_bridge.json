@@ -20,7 +20,8 @@
       "bytesize": 8,
       "parity": "E",
       "stopbits": 1,
-      "enabled": true,
+      "enabled": false,
+      "bench": true,
       "control_port": 9824
     },
     {
@@ -33,6 +34,7 @@
       "parity": "N",
       "stopbits": 1,
       "enabled": true,
+      "bench": true,
       "control_port": 9818
     },
     {
@@ -45,6 +47,7 @@
       "parity": "N",
       "stopbits": 1,
       "enabled": true,
+      "bench": true,
       "control_port": 9819
     },
     {
@@ -57,6 +60,7 @@
       "parity": "E",
       "stopbits": 1,
       "enabled": true,
+      "bench": true,
       "control_port": 9825
     },
     {
@@ -70,6 +74,7 @@
       "stopbits": 1,
       "enabled": false,
       "control_port": 9840,
+      "bench": false,
       "usage": "simcon",
       "note": "ECU 环境已废弃（2026-11-23 用户确认）；COM28 在 Windows 侧 com_present=false"
     },
@@ -84,6 +89,7 @@
       "stopbits": 1,
       "enabled": false,
       "control_port": 9841,
+      "bench": false,
       "usage": "",
       "note": "ECU 环境已废弃（2026-11-23 用户确认）；COM29 在 Windows 侧 com_present=false"
     },
@@ -92,14 +98,56 @@
       "label": "模拟集中器",
       "windows_com": "COM4",
       "tcp_port": 8814,
-      "baudrate": 115200,
+      "baudrate": 9600,
       "bytesize": 8,
       "parity": "E",
       "stopbits": 1,
       "enabled": true,
+      "bench": true,
       "control_port": 9814,
       "usage": "simcon",
       "note": "COM4 模拟集中器（2026-11-23 用户口述确认；Windows 侧为 Silicon Labs CP210x）；物理 115200/8/E"
+    },
+    {
+      "id": "hs-diag",
+      "label": "海思诊断口",
+      "windows_com": "COM8",
+      "tcp_port": 8820,
+      "control_port": 9820,
+      "baudrate": 115200,
+      "bytesize": 8,
+      "parity": "N",
+      "stopbits": 1,
+      "enabled": false,
+      "bench": false,
+      "usage": "hs-diag"
+    },
+    {
+      "id": "hs-log",
+      "label": "厂测底板log",
+      "windows_com": "COM9",
+      "tcp_port": 8821,
+      "control_port": 9821,
+      "baudrate": 921600,
+      "bytesize": 8,
+      "parity": "N",
+      "stopbits": 1,
+      "enabled": false,
+      "bench": false,
+      "usage": "hs-fc-log"
+    },
+    {
+      "id": "COM3",
+      "label": "COM3",
+      "windows_com": "COM3",
+      "tcp_port": 8822,
+      "control_port": 9822,
+      "baudrate": 115200,
+      "bytesize": 8,
+      "parity": "E",
+      "stopbits": 1,
+      "enabled": false,
+      "bench": false
     }
   ]
 }
