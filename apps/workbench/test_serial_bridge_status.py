@@ -204,7 +204,10 @@ def test_config_stale_true_when_mtime_newer_than_loaded(bridge):
     assert body["config_mtime"] == _iso(newer)  # 现场 stat，比桥自报的新
     assert body["config_stale"] is True
     assert "被修改" in body["stale_hint"]
-    assert "SIGHUP" in body["stale_hint"]
+    # 桥自报载入时刻的场景已热加载，提示语必须是"等一秒自愈"，
+    # 不能再说"需重启两侧桥"（2026-12-02：桥每秒重载，重启是错误指导）。
+    assert "无需重启" in body["stale_hint"]
+    assert "SIGHUP" not in body["stale_hint"]
     assert body["config_sources"]["wsl_bridge"]["stale"] is True
 
 

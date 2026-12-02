@@ -66,6 +66,25 @@ def now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S")
 
 
+def iso_ceil(epoch: float) -> str:
+    """把 mtime（浮点，带小数）按**向上取整到秒**转成本地 ISO。
+
+    向上取整是为了让"载入时刻 >= 实际 mtime"：读状态的一方（工作台）按
+    ``文件 mtime > 载入时刻`` 判过期，若这里向下截断，同一秒内的改动会被
+    误判成过期。取整后未改动即恒为"未过期"，改动后必然"晚于载入时刻"。
+    """
+    if not epoch:
+        return ""
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(int(epoch) + (1 if epoch % 1 else 0)))
+
+
+def file_mtime_iso(path: str) -> str:
+    try:
+        return iso_ceil(os.path.getmtime(path))
+    except OSError:
+        return ""
+
+
 def log(msg: str) -> None:
     sys.stderr.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), msg))
     sys.stderr.flush()
@@ -376,6 +395,10 @@ class Supervisor:
         self.started_at = now_iso()
         self._cfg = {}
         self._cfg_mtime = 0.0
+        #: 本次生效的配置是**什么时候载入**的（本地 ISO，秒精度）。
+        #: 与 ``started_at`` 分开记：桥每秒热加载配置，改动当场生效，
+        #: 拿进程启动时刻当基准会把"改过配置"永久误判成"还在用旧配置"。
+        self._cfg_loaded_at = ""
         self._status_path = status_path or DEFAULT_STATUS
         self._link_dir = link_dir or DEFAULT_LINK_DIR
         self._stopping = False
@@ -402,6 +425,9 @@ class Supervisor:
         cfg["ports"] = ports
         self._cfg = cfg
         self._cfg_mtime = mtime
+        # 记「这一份配置是什么时候生效的」：热加载成功的当场更新，
+        # 状态文件据此自报新鲜度，不再让读方退回进程启动时刻去猜。
+        self._cfg_loaded_at = iso_ceil(mtime) or now_iso()
         self._status_path = (cfg.get("wsl") or {}).get("status_file") or self._status_path
         self._link_dir = (cfg.get("wsl") or {}).get("link_dir") or self._link_dir
         return cfg
@@ -639,8 +665,27 @@ class Supervisor:
                 "last_ok_at": now_iso() if self.agent_state == "up" else "",
             },
             "ports": ports,
-            "config_stale": False,
+            # 配置新鲜度由桥自己如实报（2026-12-02）：先前恒写 False、也不报载入时刻，
+            # 读状态的一方只能退回"进程启动时刻"做基准，改过一次配置就永久误报过期。
+            # 现在报「这份配置载入的时刻」；载入时刻由文件 mtime 向上取整得来，
+            # 未改动恒等于 mtime（不报过期），改动后 mtime 必然晚于它。
+            "config_loaded_at": self._cfg_loaded_at,
+            "config_mtime": file_mtime_iso(self.config_path),
+            "config_stale": self._compute_stale(),
         }
+
+    def _compute_stale(self) -> bool:
+        """当前配置文件的 mtime 是否晚于本进程已载入的那一份。
+
+        桥每秒 reconcile 前都会 load_config，所以这里通常为 False；只有配置刚被写入、
+        还没轮到下一轮 reconcile 的那不到 1 秒窗口里才为 True——这是真话，不必粉饰。
+        """
+        loaded = self._cfg_loaded_at
+        if not loaded or not self._cfg_mtime:
+            return False
+        current = file_mtime_iso(self.config_path)
+        return bool(current) and current > loaded
+
 
     def write_status(self) -> None:
         try:

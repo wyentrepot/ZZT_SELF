@@ -175,10 +175,22 @@ def _file_mtime(path: Path) -> tuple[str, float | None, str]:
     return _iso_from_epoch(epoch), epoch, ""
 
 
-def _stale_hint(mtime_iso: str) -> str:
+def _stale_hint(mtime_iso: str, *, source: str = "reported") -> str:
+    """过期提示语。区分两种基准，别让"重启两侧桥"这句话骗人。
+
+    桥自 2026-12-02 起每秒热加载配置并自报载入时刻，正常情况下不会判过期；
+    真判成过期只说明「配置刚写入、桥还没轮到下一轮」（通常 <1s），等一秒即自愈。
+    只有拿不到载入时刻的旧桥，才需要退回进程启动时刻、才可能真需要重启。
+    """
+    if source == "process_start":
+        return (
+            f"串口桥配置在进程启动后被修改（{mtime_iso or '时间未知'}），"
+            "当前桥版本不上报配置载入时刻，无法确认是否已热加载："
+            "先等 1–2 秒重查；仍报过期再重启两侧桥，不要用 SIGHUP（会被当成停机）"
+        )
     return (
-        f"串口桥配置在进程启动后被修改（{mtime_iso or '时间未知'}），当前进程仍在用旧配置："
-        "需重启 Windows 侧桥与 WSL 侧桥后生效；不要用 SIGHUP（会被当成停机）"
+        f"串口桥配置刚被修改（{mtime_iso or '时间未知'}），桥还没轮到下一轮热加载："
+        "桥每秒重载一次，等 1–2 秒后重查即恢复，无需重启"
     )
 
 
@@ -237,7 +249,10 @@ def _config_freshness(config_path: Path,
         stale = True
     hint = ""
     if stale:
-        hint = str(state.get("stale_hint") or "") or _stale_hint(mtime_iso)
+        # 提示语按基准来源分岔：桥自报载入时刻 ⇒ 只是还没轮到热加载，等一秒自愈；
+        # 旧桥没有载入时刻 ⇒ 退回进程启动时刻，才谈得上"可能要重启"。
+        hint = str(state.get("stale_hint") or "") or _stale_hint(mtime_iso,
+                                                                 source=baseline_source)
 
     bridge_known = bridge_loaded_epoch is not None
     return {

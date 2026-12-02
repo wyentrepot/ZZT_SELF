@@ -105,7 +105,7 @@ python.exe <脚本> windows --config <json> --check
 | 路径不存在（`No such file`） | WSL supervisor 没起，或该口 `enabled=false` | `status` 看 OWNER；`use` 重新接管 |
 | `Invalid argument` 打开就失败 | 用了 `parity="E"` | 改回 `N` |
 | 通道 `client_connected=false` | Windows 桥没起 / TCP 不通 | `doctor`；8766 `services/bridge/start` |
-| `config_stale=true` | 配置改了但桥没重载 | 重启两侧桥，**不要 SIGHUP** |
+| `config_stale=true` | 配置刚写入、桥还没轮到下一轮热加载（<1s），或旧版桥不报载入时刻 | 先等 1–2 秒重查；仍报过期才重启两侧桥，**不要 SIGHUP** |
 | 两个域抢同一 COM（`conflict`） | 桥与诊断服务 8765 同口 | 8766 `ports/<id>/disable` 让口，别硬抢 |
 | 路径在但收不到数据 | 波特率与设备落点不一致 | `baud <COM> <rate>` 对齐业务速率 |
 

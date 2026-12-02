@@ -262,3 +262,45 @@ def test_start_is_single_instance(tmp_path, monkeypatch):
         assert not (tmp_path / "ctl.pid").exists()
     finally:
         holder.close()
+
+
+def test_status_reports_config_loaded_at_not_stale(env):
+    """状态必须自报「配置载入时刻」且默认不判过期（2026-12-02 修）。
+
+    背景：桥每秒热加载配置，但旧状态文件恒写 ``config_stale=False`` 且不报载入
+    时刻，工作台读不到基准只能退回进程启动时刻，于是"进程起来后改过配置"被永久
+    误报成"还在用旧配置、需重启两侧桥"。这里钉住自报载入时刻与未改判据。
+    """
+    sup, _agent, cfg_path, _link_dir, status = env
+    sup.reconcile()
+    sup.write_status()
+    data = json.loads(status.read_text(encoding="utf-8"))
+
+    assert data.get("config_loaded_at"), data
+    assert data.get("config_mtime"), data
+    # 刚载入完，文件没再动过 → 必须是「未过期」，不能误报
+    assert data["config_stale"] is False
+    # 载入时刻不得早于文件 mtime（向上取整保证），否则读方会把同一秒的改动当过期
+    assert data["config_loaded_at"] >= data["config_mtime"]
+    # started_at 仍然保留（进程启动时刻是另一回事，别混作载入时刻）
+    assert data.get("started_at")
+    assert data["started_at"] <= data["config_loaded_at"]
+
+
+def test_status_marks_stale_when_file_changed_after_load(env, tmp_path):
+    """配置在载入后被改、且还没轮到下一轮 reconcile → 如实报过期。"""
+    sup, _agent, cfg_path, _link_dir, status = env
+    sup.reconcile()
+    # 把配置文件改成更晚的 mtime（+5s），模拟"刚写完、还没到下一轮 reconcile"
+    future = time.time() + 5
+    os.utime(str(cfg_path), (future, future))
+    sup.write_status()
+    data = json.loads(status.read_text(encoding="utf-8"))
+    assert data["config_stale"] is True, data
+
+    # 下一轮 load_config 之后，新配置生效，过期标记必须消失
+    sup.reconcile()
+    sup.write_status()
+    data = json.loads(status.read_text(encoding="utf-8"))
+    assert data["config_stale"] is False, data
+    assert data["config_loaded_at"] >= data["config_mtime"]

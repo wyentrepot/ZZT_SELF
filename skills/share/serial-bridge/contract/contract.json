@@ -614,7 +614,9 @@
       "listen_host",
       "agent",
       "ports",
-      "config_stale"
+      "config_stale",
+      "config_loaded_at",
+      "config_mtime"
     ],
     "agent_block": {
       "state": "up|down|version_mismatch|unknown",
