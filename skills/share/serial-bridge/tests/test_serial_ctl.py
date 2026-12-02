@@ -304,3 +304,50 @@ def test_status_marks_stale_when_file_changed_after_load(env, tmp_path):
     data = json.loads(status.read_text(encoding="utf-8"))
     assert data["config_stale"] is False, data
     assert data["config_loaded_at"] >= data["config_mtime"]
+
+
+def test_com_change_reopens_on_new_port(env):
+    """配置里换了 Windows COM，正在 streaming 的口必须真拆真开（2026-12-02 修）。
+
+    原行为：reconcile 对 streaming 会话无条件 `continue`，新 spec 只存进
+    sess.spec，而 spec 只在下次 _open 时读——streaming 的口永远轮不到，
+    于是"配置改了口、桥还抱着旧 COM"，状态里却显示新 COM，极具欺骗性。
+    """
+    sup, agent, cfg_path, link_dir, status = env
+    sup.reconcile()
+    assert sup.sessions["cco-main"].state == "streaming"
+    first_handle = sup.sessions["cco-main"].handle
+
+    # 把 cco-main 换到另一个 COM
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg["ports"][0]["windows_com"] = "COM99"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    os.utime(cfg_path, (time.time() + 1, time.time() + 1))
+    sup.reconcile()
+
+    sess = sup.sessions["cco-main"]
+    assert sess.state == "streaming"
+    # 真在新口上重开：旧 handle 已关，新 open 落在 COM99
+    assert first_handle in agent.closed
+    assert any(item.get("com") == "COM99" for item in agent.opens), agent.opens
+    assert sess.spec["windows_com"] == "COM99"
+    sup.write_status()
+    data = json.loads(status.read_text(encoding="utf-8"))
+    assert data["ports"]["cco-main"]["windows_com"] == "COM99"
+    assert data["ports"]["cco-main"]["state"] == "streaming"
+
+
+def test_baud_only_change_does_not_tear_down(env):
+    """只改波特率不拆会话：波特率有独立热切换链路，不该被当换口处理。"""
+    sup, agent, cfg_path, _link_dir, _status = env
+    sup.reconcile()
+    handle = sup.sessions["cco-main"].handle
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg["ports"][0]["baudrate"] = 9600
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    os.utime(cfg_path, (time.time() + 1, time.time() + 1))
+    sup.reconcile()
+    assert sup.sessions["cco-main"].handle == handle      # 还是同一个会话
+    assert handle not in agent.closed
+    # 但新 spec 要带过去，供后续 baud 联动使用
+    assert sup.sessions["cco-main"].spec["baudrate"] == 9600

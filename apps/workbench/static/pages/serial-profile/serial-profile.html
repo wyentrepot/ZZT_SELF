@@ -137,6 +137,15 @@ h1 { font-size: var(--fs-2xl); margin-bottom: var(--sp-1-5); }
   font-size: var(--btn-fs); font-family: inherit;
 }
 .tag-toolbar button:disabled { opacity: 0.5; cursor: not-allowed; }
+/* ---- 模拟电表串口区块 ---- */
+.meter-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: var(--sp-3);
+  margin-bottom: var(--sp-3);
+}
+.meter-grid .field { margin-bottom: 0; }
+#smStatus dd { word-break: break-all; font-size: var(--fs-xs); font-family: var(--font-mono); }
 </style>
 </head>
 <body data-api-base="/api">
@@ -161,6 +170,71 @@ h1 { font-size: var(--fs-2xl); margin-bottom: var(--sp-1-5); }
   <div class="tag-toolbar">
     <button type="button" id="btnTagSave">保存标签</button>
     <span id="tagHint" style="color:var(--color-fg-dim);font-size:var(--fs-sm);align-self:center;"></span>
+  </div>
+</section>
+
+<!-- 模拟电表串口：换线/换口要能在这里改，进入页面即加载当前值（2026-12-02） -->
+<section class="tag-section" id="simeterSection">
+  <h2>模拟电表串口 <span class="tag-sub">换线或换口在这里改；保存后桥约 1 秒内按新参数重开该口，不用重启工作台</span></h2>
+  <div class="meter-grid">
+    <div class="field">
+      <label for="smCom">Windows 串口（COM）</label>
+      <input type="text" id="smCom" list="smComList" placeholder="如 COM20" autocomplete="off">
+      <datalist id="smComList"></datalist>
+      <div class="error" id="smComError"></div>
+    </div>
+    <div class="field">
+      <label for="smBaud">波特率</label>
+      <input type="text" id="smBaud" list="smBaudList" placeholder="如 2400" autocomplete="off">
+      <datalist id="smBaudList"></datalist>
+      <div class="error" id="smBaudError"></div>
+    </div>
+    <div class="field">
+      <label for="smParity">校验位</label>
+      <select id="smParity">
+        <option value="E">E · 偶校验</option>
+        <option value="O">O · 奇校验</option>
+        <option value="N">N · 无校验</option>
+      </select>
+      <div class="error" id="smParityError"></div>
+    </div>
+    <div class="field">
+      <label for="smBytesize">数据位</label>
+      <select id="smBytesize">
+        <option value="8">8</option>
+        <option value="7">7</option>
+        <option value="6">6</option>
+        <option value="5">5</option>
+      </select>
+      <div class="error" id="smBytesizeError"></div>
+    </div>
+    <div class="field">
+      <label for="smStopbits">停止位</label>
+      <select id="smStopbits">
+        <option value="1">1</option>
+        <option value="2">2</option>
+      </select>
+      <div class="error" id="smStopbitsError"></div>
+    </div>
+    <div class="field">
+      <label for="smEnabled">启用</label>
+      <select id="smEnabled">
+        <option value="true">启用（参与台架）</option>
+        <option value="false">停用</option>
+      </select>
+      <div class="error" id="smEnabledError"></div>
+    </div>
+  </div>
+  <div class="tag-toolbar">
+    <button type="button" id="btnSmSave">保存模拟电表串口</button>
+    <button type="button" id="btnSmReload">重新读取</button>
+    <span id="smHint" style="color:var(--color-fg-dim);font-size:var(--fs-sm);align-self:center;"></span>
+  </div>
+  <div class="slot-status" id="smStatus">
+    <dl>
+      <dt>当前来源</dt><dd id="smSource">—</dd>
+      <dt>桥配置</dt><dd id="smBridgePath">—</dd>
+    </dl>
   </div>
 </section>
 

@@ -108,3 +108,46 @@ def test_focusable_error_summary():
     js = _js()
     # 部分失败时提供可聚焦错误摘要（tabindex / focus / summary）
     assert "summary" in js.lower() or "错误摘要" in js or "tabindex" in html
+
+
+# ---------------------------------------------------------------------------
+# 模拟电表串口区块（2026-12-02：换线/换口要能在页面上改）
+# ---------------------------------------------------------------------------
+
+def test_simeter_section_present_with_all_fields():
+    """页面上必须有模拟电表串口区块，且六个字段齐全（换线只改这里）。"""
+    html = _html()
+    assert 'id="simeterSection"' in html
+    assert "模拟电表串口" in html
+    for field_id in ("smCom", "smBaud", "smParity", "smBytesize", "smStopbits", "smEnabled"):
+        assert 'id="%s"' % field_id in html, field_id
+    assert 'id="btnSmSave"' in html
+    assert 'id="btnSmReload"' in html
+
+
+def test_simeter_section_loads_on_page_init():
+    """进页面即读当前值回填——不能让用户猜，也不能等手动点。"""
+    js = _js()
+    assert "loadSimeter" in js
+    assert "/simeter-port" in js
+    # init 里必须带上它，与其它加载并行
+    init_block = js.split("(async function init()")[-1]
+    assert "loadSimeter()" in init_block, "init 未加载模拟电表配置"
+
+
+def test_simeter_save_uses_put_and_reports_reload():
+    js = _js()
+    save_block = js.split("async function doSimeterSave()")[-1].split("// ---------- 绑定")[0]
+    assert 'method: "PUT"' in save_block
+    assert "/simeter-port" in save_block
+    # 保存后要告诉用户桥会自重载，别让人以为要重启
+    assert "重开该口" in save_block or "重载" in save_block
+
+
+def test_simeter_parity_allows_even_and_odd():
+    """物理校验位由桥侧实现：页面必须能选 E/O，不能只给 N。"""
+    html = _html()
+    parity_block = html.split('id="smParity"')[1].split("</select>")[0]
+    assert 'value="E"' in parity_block
+    assert 'value="O"' in parity_block
+    assert 'value="N"' in parity_block

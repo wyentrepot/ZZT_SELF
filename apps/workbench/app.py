@@ -575,6 +575,11 @@ def create_workbench_app(
         resource_registry=app.state.serial_resource_registry,
     ))
 
+    # ---- 3.8 模拟电表串口配置（换线/换口不用再手改两个文件，2026-12-02）----
+    from .simeter_port_api import create_simeter_port_router
+
+    app.include_router(create_simeter_port_router())
+
     # ---- 4. 编排路由 ----
     app.include_router(orchestration_router)
 

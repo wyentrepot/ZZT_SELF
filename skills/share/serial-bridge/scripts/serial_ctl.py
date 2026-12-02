@@ -286,6 +286,27 @@ class PortSession:
             self._baud_map = mapping
         return self._baud_map
 
+    def set_pty_baud(self, baud: int) -> None:
+        """按配置把 PTY 速率改掉，触发 watch_termios 去让 Windows 重开 COM。
+
+        配置里改了 baudrate 时用这条：与"应用自己改 PTY"完全同一条链路，
+        不拆会话、不影响其它口。设不上就让 watch 下一轮再试。
+        """
+        if self.slave_fd is None:
+            return
+        speed = self._termios_baud().items()
+        target = None
+        for code, rate in speed:
+            if rate == int(baud):
+                target = code
+                break
+        if target is None:
+            log("%s PTY 不支持速率 %d，保持原值" % (self.id, baud))
+            return
+        attrs = termios.tcgetattr(self.slave_fd)
+        attrs[4] = attrs[5] = target
+        termios.tcsetattr(self.slave_fd, termios.TCSANOW, attrs)
+
     def current_pty_baud(self) -> int:
         """应用在 PTY 上改的速率；读不到就返回 0。"""
         if self.slave_fd is None:
@@ -435,6 +456,17 @@ class Supervisor:
     def enabled_ports(self) -> dict:
         return {p["id"]: p for p in (self._cfg.get("ports") or []) if p.get("enabled")}
 
+    @staticmethod
+    def _com_changed(sess, spec: dict) -> bool:
+        """本口的 Windows COM 是否与当前会话持有的那个不同。
+
+        只比 COM：波特率有单独的热切换链路（PTY termios → 控制口 →
+        Windows 重开），不靠拆会话；label/note 之类更不影响通道。
+        """
+        held = str((sess.spec or {}).get("windows_com") or "").strip().upper()
+        want = str(spec.get("windows_com") or "").strip().upper()
+        return bool(held) and bool(want) and held != want
+
     # ---- reconcile ----
     def reconcile(self) -> None:
         cfg = self.load_config()
@@ -464,7 +496,25 @@ class Supervisor:
                 self._teardown(pid, "blocked", "COM_BLOCKED")
                 continue
             if sess.state == "streaming":
-                continue
+                # COM 改了要重开（2026-12-02）：原来这里无条件 continue，只把新
+                # spec 存到 sess.spec 上就完事，而 spec 只在下次 _open 时读——正在
+                # streaming 的口永远轮不到下次，于是"配置里换了 COM、桥还抱着旧口"，
+                # 状态里显示的 windows_com 还是新的，极具欺骗性。换口必须真拆真开。
+                if self._com_changed(sess, spec):
+                    self._teardown(pid, "idle", "", reason="COM_CHANGED")
+                    continue
+                # 没换口也要把新 spec 带过去（2026-12-02）：原来只在 _open 时赋值，
+                # streaming 的口拿不到新配置，只改波特率时会话里还是旧值。
+                sess.spec = spec
+                want_baud = int(spec.get("baudrate") or 0)
+                if want_baud and want_baud != sess.desired_baud:
+                    # 配置里换了速率：走与"应用改 PTY"同一条链路（termios → 控制口
+                    # → Windows 重开 COM），不拆会话，其余口不受影响。desired_baud
+                    # 由 drain_baud 在真正改成功后更新，这里不抢着改。
+                    try:
+                        sess.set_pty_baud(want_baud)
+                    except Exception as exc:  # noqa: BLE001 - 设不上就交给 watch 下一轮
+                        log("%s 按配置改速率 %d 失败：%r" % (pid, want_baud, exc))
 
         if self.agent_state != "up":
             for pid, spec in wanted.items():
@@ -547,7 +597,7 @@ class Supervisor:
         sess.handle = ""
         sess.data_port = 0
 
-    def _teardown(self, pid: str, state: str, code: str) -> None:
+    def _teardown(self, pid: str, state: str, code: str, reason: str = "") -> None:
         sess = self.sessions.pop(pid, None)
         if sess is None:
             return
@@ -557,7 +607,7 @@ class Supervisor:
             except AgentError as exc:
                 log("%s 关 handle 失败：%s" % (pid, exc.code))
         sess.teardown()
-        log("%s 已拆除（%s）" % (pid, state or "idle"))
+        log("%s 已拆除（%s）" % (pid, reason or state or "idle"))
         if state in ("blocked", "absent", "busy", "error", "agent_down"):
             sess.state = state
             if code:

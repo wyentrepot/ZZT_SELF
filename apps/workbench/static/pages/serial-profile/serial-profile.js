@@ -461,6 +461,129 @@
     }
   }
 
+  // ---------- 模拟电表串口（换线/换口，2026-12-02）----------
+  // 口径：进入页面即读当前值并回填，不留给用户猜；保存后提示桥约 1 秒重开该口。
+  var smBusy = false;
+  var smLoaded = null;
+
+  function smEl(id) { return document.getElementById(id); }
+
+  function smFillPortOptions(data) {
+    var list = smEl("smComList");
+    if (!list) return;
+    list.innerHTML = "";
+    var seen = {};
+    // 在线枚举到的真实端口（来自 /module-serial/ports）
+    (portDetails || []).forEach(function (p) {
+      var device = String(p.device || p.com || "").trim();
+      if (!device || seen[device]) return;
+      seen[device] = true;
+      var opt = document.createElement("option");
+      opt.value = device;
+      opt.label = String(p.description || p.label || device);
+      list.appendChild(opt);
+    });
+    // 已绑定的 COM 即便当前没枚举到也要留住，否则保存后会丢
+    var bound = data && data.windows_com ? String(data.windows_com) : "";
+    if (bound && !seen[bound]) {
+      var keep = document.createElement("option");
+      keep.value = bound;
+      keep.label = "已绑定（当前未枚举）";
+      list.appendChild(keep);
+    }
+  }
+
+  function smFillBaudOptions(data) {
+    var list = smEl("smBaudList");
+    if (!list) return;
+    list.innerHTML = "";
+    (data && data.common_baudrates ? data.common_baudrates : []).forEach(function (rate) {
+      var opt = document.createElement("option");
+      opt.value = String(rate);
+      list.appendChild(opt);
+    });
+  }
+
+  function smRender(data) {
+    smLoaded = data;
+    if (smEl("smCom")) smEl("smCom").value = data.windows_com || "";
+    if (smEl("smBaud")) smEl("smBaud").value = data.baudrate != null ? String(data.baudrate) : "";
+    if (smEl("smParity")) smEl("smParity").value = (data.parity || "E").toUpperCase();
+    if (smEl("smBytesize")) smEl("smBytesize").value = String(data.bytesize || 8);
+    if (smEl("smStopbits")) smEl("smStopbits").value = String(data.stopbits || 1);
+    if (smEl("smEnabled")) smEl("smEnabled").value = data.enabled === false ? "false" : "true";
+    smFillPortOptions(data);
+    smFillBaudOptions(data);
+    var sourceText = {
+      bridge: "桥配置（config/serial_bridge.json）",
+      mapping: "工作台映射（config/serial_ports.json）",
+      "default": "默认值（两处都没有该口，请先保存一次）",
+    }[data.source] || String(data.source || "—");
+    if (smEl("smSource")) {
+      smEl("smSource").textContent = sourceText +
+        (data.mapping_configured === false ? "；映射文件里没有该口，保存时不同步" : "");
+    }
+    if (smEl("smBridgePath")) smEl("smBridgePath").textContent = data.bridge_config || "—";
+    ["smCom", "smBaud", "smParity", "smBytesize", "smStopbits", "smEnabled"].forEach(function (id) {
+      var err = smEl(id + "Error");
+      if (err) err.textContent = "";
+    });
+  }
+
+  async function loadSimeter() {
+    try {
+      var data = await request(api("/simeter-port"));
+      smRender(data);
+      return data;
+    } catch (err) {
+      if (smEl("smHint")) smEl("smHint").textContent = "读取模拟电表串口失败：" + err.message;
+      return null;
+    }
+  }
+
+  function smCollect() {
+    var body = {};
+    var com = (smEl("smCom") ? smEl("smCom").value : "").trim();
+    if (com) body.windows_com = com;
+    var baud = (smEl("smBaud") ? smEl("smBaud").value : "").trim();
+    if (baud) body.baudrate = Number(baud);
+    if (smEl("smParity")) body.parity = smEl("smParity").value;
+    if (smEl("smBytesize")) body.bytesize = Number(smEl("smBytesize").value);
+    if (smEl("smStopbits")) body.stopbits = Number(smEl("smStopbits").value);
+    if (smEl("smEnabled")) body.enabled = smEl("smEnabled").value === "true";
+    return body;
+  }
+
+  async function doSimeterSave() {
+    if (smBusy) return;
+    var body = smCollect();
+    if (!body.windows_com && smLoaded && !smLoaded.windows_com) {
+      if (smEl("smHint")) smEl("smHint").textContent = "请先填 Windows 串口（如 COM20）";
+      return;
+    }
+    smBusy = true;
+    var btn = smEl("btnSmSave");
+    if (btn) btn.disabled = true;
+    if (smEl("smHint")) smEl("smHint").textContent = "保存中…";
+    try {
+      var data = await request(api("/simeter-port"), {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      smRender(data);
+      var note = data.mapping_note ? "；映射：" + data.mapping_note : "";
+      if (smEl("smHint")) {
+        smEl("smHint").textContent = "已保存（" + (data.changed || []).join("、") + "）" + note + "。桥约 1 秒后按新参数重开该口";
+      }
+    } catch (err) {
+      if (smEl("smHint")) smEl("smHint").textContent = "保存失败：" + err.message;
+    } finally {
+      smBusy = false;
+      if (btn) btn.disabled = false;
+    }
+  }
+
   // ---------- 绑定 ----------
   var saveBtn = $("btnSave");
   var applyBtn = $("btnApply");
@@ -469,11 +592,18 @@
   if (applyBtn) applyBtn.addEventListener("click", doApply);
   if (refreshBtn) refreshBtn.addEventListener("click", doRefresh);
   if (tagBtn) tagBtn.addEventListener("click", doTagSave);
+  if (smEl("btnSmSave")) smEl("btnSmSave").addEventListener("click", doSimeterSave);
+  if (smEl("btnSmReload")) {
+    smEl("btnSmReload").addEventListener("click", function () {
+      if (smEl("smHint")) smEl("smHint").textContent = "";
+      loadSimeter();
+    });
+  }
 
   // 初始加载
   (async function init() {
     try {
-      await Promise.all([loadProfiles(), loadPorts(), loadTags(), loadStates()]);
+      await Promise.all([loadProfiles(), loadPorts(), loadTags(), loadStates(), loadSimeter()]);
       renderSlots();
     } catch (err) {
       showSummary("加载失败：" + err.message);

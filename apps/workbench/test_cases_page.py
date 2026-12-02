@@ -45,7 +45,11 @@ def test_cases_page_files_exist():
     assert JS_PATH.is_file(), "缺少 apps/workbench/static/pages/cases/cases.js"
     html = html_text()
     assert "用例库" in html
-    assert 'src="cases.js"' in html
+    # 引用必须带版本号（2026-11-30）：cases.html 曾漏带 ?v=，后端修好而浏览器
+    # 还在跑旧 JS，表现为"改了代码页面没变"。这里只要求 cases.js 带 ?v=，
+    # 具体版本串允许随改动递增。
+    assert re.search(r'src="cases\.js\?v=[^"]+"', html), (
+        "cases.js 引用必须带 ?v= 版本号，避免浏览器缓存旧脚本")
 
 
 def test_nav_registers_cases_page():
