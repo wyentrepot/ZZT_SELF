@@ -203,6 +203,38 @@ class BatchReadRequest(BaseModel):
 # ---------------------------------------------------------------------------
 # 应用工厂
 # ---------------------------------------------------------------------------
+def _addr_direction_echo(params: Any) -> dict:
+    """把「传入地址 → 线上实际字节 → 反序后」摆清楚，供调用方核对方向。
+
+    背景（2026-12-02）：BCD 地址在线上是整字节反序（协议规定多字节低字节在前），
+    这层反转是隐式的。删档时传了正序地址，线上却发反序，CCO 找不到该条只回
+    普通确认，档案数目不变——现象像「CCO 不删」，实则方向错了。
+    本函数不改行为，只把方向摆到响应里，让人一眼看出传的和发的不一样。
+    """
+    if not isinstance(params, dict):
+        return {}
+    raw = params.get("meters") or params.get("meter_addrs") or params.get("addr")
+    if raw is None:
+        return {}
+    items = raw if isinstance(raw, (list, tuple)) else [raw]
+    out = []
+    for item in items:
+        text = str(item or "").strip()
+        if len(text) != 12 or not text.isdigit():
+            continue
+        wire = bytes.fromhex(text)[::-1].hex().upper()
+        out.append({
+            "传入": text,
+            "线上字节": wire,
+            "是否反序": wire != text,
+            "说明": ("线上按低字节在前发送，与你传入的顺序相反；"
+                     "如果要让线上发出 Z，传入值应为 Z 的反序"
+                     if wire != text else
+                     "该地址反序后与自身相同（如全同数字），方向不影响结果"),
+        })
+    return {"addresses": out} if out else {}
+
+
 def create_simcon_app(prefix: str = "/api/simcon", resource_registry: SerialResourceRegistry | None = None,
                       journal_dir=None) -> FastAPI:
     """创建模拟集中器子应用。
@@ -677,7 +709,13 @@ def create_simcon_app(prefix: str = "/api/simcon", resource_registry: SerialReso
             )
         except Exception as exc:
             raise HTTPException(status_code=422, detail=f"构帧失败：{exc}") from exc
-        return {"hex": data.hex(" ").upper(), "length": len(data)}
+        out = {"hex": data.hex(" ").upper(), "length": len(data)}
+        # 地址方向对照（2026-12-02）：BCD 地址在线上是「整字节反序」（协议规定
+        # 多字节低字节在前）。这层反转对调用方是隐式的——删档时传了正序地址，
+        # 线上却发反序，CCO 找不到该条只回确认，档案纹丝不动，极难自查。
+        # 这里把「传入值 → 线上实际字节 → 反序后」摆到响应里，方向一眼可见。
+        out["addr_echo"] = _addr_direction_echo(request.params)
+        return out
 
     @app.post(f"{prefix}/mclt/11e3_preview")
     async def mclt_11e3_preview(request: Mclt11E3PreviewRequest):

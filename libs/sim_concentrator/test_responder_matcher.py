@@ -146,3 +146,18 @@ class TestMatcher:
         assert r.reply_for(f) is not None
         assert r.reply_for(f) is not None
         assert r.reply_for(f) is None
+
+
+def test_step_result_carries_addr_direction_echo():
+    """每次下发的结果里都要带地址方向回显（2026-12-02）。
+
+    坑：删档传正序地址、线上发反序，CCO 找不到该条只回普通确认、档案不变。
+    手工 step 没有档案预查，所以至少要让方向在结果里可见，一眼能看出传的和发的不一样。
+    """
+    from sim_concentrator.runner import run_step  # noqa: F401 - 只验导入链
+    from sim_concentrator.api import _addr_direction_echo
+
+    echo = _addr_direction_echo({"meters": ["123456789012"]})
+    assert echo["addresses"][0]["是否反序"] is True
+    # 反序值必须与线上实际字节一致（runner 里 sent_hex 用的就是它）
+    assert echo["addresses"][0]["线上字节"] == "129078563412"

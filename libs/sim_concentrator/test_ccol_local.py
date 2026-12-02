@@ -295,3 +295,38 @@ def test_auto_reply_logs_send_failure(caplog):
         _auto_reply(io, rp, _cco(0x06, 230))
     assert any("自动应答发送失败" in rec.message for rec in caplog.records), \
         caplog.records
+
+
+def test_addr_direction_echo_shows_reverse_for_non_palindrome():
+    """构帧回显必须摆出「传入 → 线上」的方向差（2026-12-02）。
+
+    坑：BCD 地址线上整字节反序，这层反转是隐式的。删档传正序地址、线上发
+    反序，CCO 找不到该条只回普通确认，档案数不变——像「CCO 不删」，实则方向错。
+    """
+    from sim_concentrator.api import _addr_direction_echo
+
+    echo = _addr_direction_echo({"meters": ["123456789012"]})
+    addr = echo["addresses"][0]
+    assert addr["传入"] == "123456789012"
+    assert addr["线上字节"] == "129078563412"
+    assert addr["是否反序"] is True
+    assert "反序" in addr["说明"]
+
+
+def test_addr_direction_echo_flags_palindrome_as_no_diff():
+    """全同数字地址反序后与自身相同，要如实说明「方向不影响结果」。"""
+    from sim_concentrator.api import _addr_direction_echo
+
+    echo = _addr_direction_echo({"meters": ["666666666666"]})
+    addr = echo["addresses"][0]
+    assert addr["线上字节"] == "666666666666"
+    assert addr["是否反序"] is False
+    assert "不影响结果" in addr["说明"]
+
+
+def test_addr_direction_echo_empty_when_no_address():
+    """没有地址类参数时不要瞎编回显。"""
+    from sim_concentrator.api import _addr_direction_echo
+
+    assert _addr_direction_echo({"task_id": 1}) == {}
+    assert _addr_direction_echo(None) == {}

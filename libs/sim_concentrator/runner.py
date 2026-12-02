@@ -367,6 +367,17 @@ def run_step(io: SerialIO, responder: Optional[Responder],
             result["reason"] = f"构帧失败: {e!r}"
             return result
         result["sent_hex"] = frame_to_hex(raw)
+        # 地址方向回显（2026-12-02）：BCD 地址线上整字节反序，这层反转是隐式的。
+        # 手工下发删档时传正序、线上发反序，CCO 找不到该条只回确认、档案不变，
+        # 现象像「设备不删」实则方向错。这里把方向摆到每次下发的结果里。
+        try:
+            from sim_concentrator.api import _addr_direction_echo
+            _send_params = (step.get("send") or {}).get("params")
+            _echo = _addr_direction_echo(_send_params)
+            if _echo:
+                result["addr_echo"] = _echo
+        except Exception:  # noqa: BLE001 - 回显失败不影响下发
+            pass
         # 发送前清空接收队列：上一步/上一次请求遗留的应答若还躺在队列里，
         # 会被当成本次应答（2026-11-19 实测 sent seq=05 / matched seq=02 的假 pass）。
         # 只清队列不动历史（history 供 expect_history 分支使用）。
