@@ -351,3 +351,48 @@ def test_baud_only_change_does_not_tear_down(env):
     assert handle not in agent.closed
     # 但新 spec 要带过去，供后续 baud 联动使用
     assert sup.sessions["cco-main"].spec["baudrate"] == 9600
+
+
+def test_stalled_channel_is_rebuilt(env, monkeypatch):
+    """streaming 但长时间零字节 → 桥主动拆了重建（2026-12-02 通道自检）。
+
+    现场：COM4 的会话句柄假活，rx 冻结在 2010 不动，桥却报 streaming，
+    CCO 的帧全被吞掉，排查一路往协议/接线/固件上跑。
+    """
+    sup, agent, _cfg, link_dir, status = env
+    sup.reconcile()
+    sess = sup.sessions["cco-main"]
+    assert sess.state == "streaming"
+    first_handle = sess.handle
+
+    # 把「上次收到字节」拨到很久以前，模拟通道假活
+    monkeypatch.setattr(ctl, "RX_STALL_SECONDS", 60.0)
+    sess.last_rx_at = time.monotonic() - 120.0
+    assert sup._rx_stalled(sess) is True
+
+    sup.reconcile()
+    # 旧会话已拆、旧 handle 已关，并且重新开了一个新会话
+    assert first_handle in agent.closed
+    assert sup.sessions["cco-main"].state == "streaming"
+    assert sup.sessions["cco-main"].handle not in (first_handle, "")
+
+
+def test_fresh_channel_not_stalled(env):
+    """刚收到字节的口不能判假活，否则会把正常口反复拆了重建。"""
+    sup, _agent, _cfg, _link_dir, _status = env
+    sup.reconcile()
+    sess = sup.sessions["cco-main"]
+    sess.last_rx_at = time.monotonic()
+    assert sup._rx_stalled(sess) is False
+
+
+def test_status_reports_rx_silence(env):
+    """状态里要如实给出「距上次收字节多久」和是否假活，别只报 streaming。"""
+    sup, _agent, _cfg, _link_dir, status = env
+    sup.reconcile()
+    sup.sessions["cco-main"].last_rx_at = time.monotonic()
+    sup.write_status()
+    data = json.loads(status.read_text(encoding="utf-8"))
+    port = data["ports"]["cco-main"]
+    assert port["rx_silent_s"] is not None and port["rx_silent_s"] >= 0
+    assert port["rx_stalled"] is False

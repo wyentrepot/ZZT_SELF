@@ -71,7 +71,8 @@
       "id": "s2",
       "block": "nwk.topology",
       "params": {
-        "wait_s": 300
+        "wait_s": 300,
+        "expect_sta_count": 1
       },
       "on_fail": "stop",
       "expect": [

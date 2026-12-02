@@ -61,6 +61,11 @@ BACKOFF = {
 }
 NO_RETRY = {"COM_BLOCKED", "BAD_PARAMS"}
 
+#: 通道自检阈值（秒）：streaming 状态下连续这么久没有收到任何字节，判「假活」。
+#: 取 60s 是因为 CCO/STA 日志口平时一直有输出、模拟设备口至少每 3s 有 14F2 轮询；
+#: 真静默 60s 基本可断定通道已死，而不是业务空闲。
+RX_STALL_SECONDS = 60.0
+
 
 def now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S")
@@ -221,6 +226,8 @@ class PortSession:
         self.handle = ""
         self.data_port = 0
         self.rx_bytes = 0
+        #: 最近一次真的收到字节的时刻（单调时钟）。通道自检用它判断「说连着但没数据」。
+        self.last_rx_at = 0.0
         self.tx_bytes = 0
         self.dropped_bytes = 0
         self.last_error = ""
@@ -338,6 +345,7 @@ class PortSession:
                     break
                 if data:
                     self.rx_bytes += len(data)
+                    self.last_rx_at = time.monotonic()
                     try:
                         os.write(master, data)
                     except OSError:
@@ -467,6 +475,13 @@ class Supervisor:
         want = str(spec.get("windows_com") or "").strip().upper()
         return bool(held) and bool(want) and held != want
 
+    @staticmethod
+    def _rx_stalled(sess) -> bool:
+        """streaming 且连续 RX_STALL_SECONDS 没收到任何字节 → 判通道假活。"""
+        if sess.state != "streaming" or not sess.last_rx_at:
+            return False
+        return (time.monotonic() - sess.last_rx_at) > RX_STALL_SECONDS
+
     # ---- reconcile ----
     def reconcile(self) -> None:
         cfg = self.load_config()
@@ -502,6 +517,12 @@ class Supervisor:
                 # 状态里显示的 windows_com 还是新的，极具欺骗性。换口必须真拆真开。
                 if self._com_changed(sess, spec):
                     self._teardown(pid, "idle", "", reason="COM_CHANGED")
+                    continue
+                # 通道自检（2026-12-02）：说是 streaming、实际长时间零字节 →
+                # 通道已假活，主动拆了重建。不这么做的后果：桥一直报正常，
+                # 上层（含人）会把无数据误判成协议/接线/固件问题。
+                if self._rx_stalled(sess):
+                    self._teardown(pid, "idle", "", reason="RX_STALLED")
                     continue
                 # 没换口也要把新 spec 带过去（2026-12-02）：原来只在 _open 时赋值，
                 # streaming 的口拿不到新配置，只改波特率时会话里还是旧值。
@@ -662,6 +683,15 @@ class Supervisor:
                 "tx_bytes": sess.tx_bytes,
                 "dropped_bytes": sess.dropped_bytes,
                 "last_error": sess.last_error,
+                # 通道自检（2026-12-02）：距上次真收到字节过了多久（秒）。
+                # 状态是 streaming 但这里一直涨，就是「说连着却没数据」——今天
+                # 就是这样：rx 冻结在 2010，桥仍报正常，CCO 的帧全被吞。
+                "rx_silent_s": (round(time.monotonic() - sess.last_rx_at, 1)
+                                if sess.state == "streaming" and sess.last_rx_at else None),
+                "rx_stalled": bool(
+                    sess.state == "streaming" and sess.last_rx_at
+                    and (time.monotonic() - sess.last_rx_at) > RX_STALL_SECONDS
+                ),
                 "physical": physical,
                 # 新字段
                 "state": sess.state,

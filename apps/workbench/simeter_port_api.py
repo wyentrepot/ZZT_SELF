@@ -35,11 +35,11 @@ SIMETER_PORT_ID = "simeter"
 VALID_PARITIES = ("N", "E", "O")
 
 #: 首屏默认值：换上新线、配置还没读到时用它，台架不至于因为"没填"而开不了工。
-#: 触摸屏电表台架常用 2400/E/8/1（模拟电表页打开时 PARITY 由页面决定，
-#: 这里给的是物理口缺省，用户可改）。
+#: 9600/E/8/1 按用户 2026-12-02 指定（与现场模拟电表口一致）；仅作缺省回填，
+#: 读到真实配置后一律以配置为准。
 DEFAULTS: dict[str, Any] = {
     "windows_com": "",
-    "baudrate": 2400,
+    "baudrate": 9600,
     "bytesize": 8,
     "parity": "E",
     "stopbits": 1,

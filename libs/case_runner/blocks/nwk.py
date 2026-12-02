@@ -68,6 +68,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from case_runner.blocks.common import (  # noqa: F401 - 下面一并对旧调用方再导出
     AFN_CONFIRM,
+    coerce_int,
     AFN_ROUTE_QUERY,
     ARCHIVE_COUNT_NOTE,
     DEFAULT_MIN_ONLINE,
@@ -769,6 +770,7 @@ def judge_topology(
     *,
     min_ratio: Any = DEFAULT_MIN_RATIO,
     master_included: Any = False,
+    expect_sta_count: Any = None,
 ) -> Tuple[str, str, Dict[str, Any]]:
     """拓扑是否达到「档案数 × min_ratio」门槛（三态；块唯一判定入口）。
 
@@ -802,7 +804,13 @@ def judge_topology(
     archive_total = archive.get("total") if isinstance(archive.get("total"), int) else None
     total = topology.get("total") if isinstance(topology.get("total"), int) else None
     masters = topology.get("masters") if isinstance(topology.get("masters"), int) else 0
-    required = required_topology_count(archive_total, min_ratio)
+    # 台架口径（2026-12-02 用户拍板）：CCO 档案池是**全局共用**的，历史残留会把
+    # 「档案数 × 98%」门槛顶得很高；而台架上常常只有 1 块测试 STA。
+    # 这时用例可显式声明「本次只关心 N 个 STA」——只要这 N 个在网即算达标，
+    # 不再被无关档案拖累。不声明则维持原来的档案池口径（严格，不变）。
+    explicit_expect = coerce_int(expect_sta_count, 0)
+    required = (explicit_expect if (explicit_expect and explicit_expect > 0)
+                else required_topology_count(archive_total, min_ratio))
     include_master = flag_of(master_included, False)
     actual = {
         "节点总数量": total,
@@ -812,6 +820,8 @@ def judge_topology(
         "本次应答节点数": topology.get("answered"),
         "主节点数": masters,
         "口径": "含主节点" if include_master else "仅从节点",
+        "门槛来源": ("用例显式期望 STA 数" if (explicit_expect and explicit_expect > 0)
+                     else "档案数 × 比例"),
     }
 
     if archive_total == 0:
@@ -848,10 +858,16 @@ def judge_topology(
         both = "仅从节点口径 = 节点总数量 %d − 主节点 %d" % (total, masters)
     actual["在网从节点数"] = slaves
     verdict = FACT_YES if effective >= required else FACT_NO
-    detail = "%s=%d %s 门槛 %d（档案数=%d × %s 向上取整；%s）" % (
-        head, effective, "≥" if verdict == FACT_YES else "<", required,
-        archive_total, ratio_text, both,
-    )
+    if explicit_expect and explicit_expect > 0:
+        detail = "%s=%d %s 门槛 %d（用例显式期望 %d 个 STA 在网；档案池另有 %d 条，不计入）" % (
+            head, effective, "≥" if verdict == FACT_YES else "<", required,
+            explicit_expect, archive_total,
+        )
+    else:
+        detail = "%s=%d %s 门槛 %d（档案数=%d × %s 向上取整；%s）" % (
+            head, effective, "≥" if verdict == FACT_YES else "<", required,
+            archive_total, ratio_text, both,
+        )
     return verdict, detail, actual
 
 
@@ -1154,6 +1170,8 @@ def block_topology(params: Any, ctx: Any = None) -> BlockResult:
             detail=detail,
         )
     master_included = flag_of(action.get("master_included"), False)
+    # 用例可显式声明「本次只关心 N 个 STA 在网」，绕开全局档案池门槛（2026-12-02）
+    expect_sta_count = action.get("expect_sta_count")
     wait_s = coerce_float(action.get("wait_s"), DEFAULT_WAIT_TOPOLOGY)
     interval = coerce_float(action.get("poll_interval_s"), DEFAULT_POLL_INTERVAL)
     expect_timeout = action.get("expect_timeout", DEFAULT_TIMEOUT)
@@ -1179,7 +1197,8 @@ def block_topology(params: Any, ctx: Any = None) -> BlockResult:
 
     def stop(snapshot: Any) -> Optional[str]:
         fact, _why, _actual = judge_topology(
-            snapshot, min_ratio=ratio, master_included=master_included
+            snapshot, min_ratio=ratio, master_included=master_included,
+            expect_sta_count=expect_sta_count,
         )
         if fact == FACT_YES:
             return "satisfied"
@@ -1204,7 +1223,8 @@ def block_topology(params: Any, ctx: Any = None) -> BlockResult:
         *[snap.get("topology", {}).get("job_ids") for snap in loop["snapshots"]],
     )
     fact, judge_detail, judge_actual = judge_topology(
-        latest, min_ratio=ratio, master_included=master_included
+        latest, min_ratio=ratio, master_included=master_included,
+        expect_sta_count=expect_sta_count,
     )
 
     # ---- 环境类：台架/能力不可用 ---------------------------------------- #

@@ -280,6 +280,10 @@ def create_workbench_app(
         # startup：后台预热用例清单装载（§4.8，不阻塞监听；失败只记日志）。
         # shutdown：无需清理（warmup 是 daemon 线程，随进程退出）。
         _spawn_cases_warmup(app)
+        # 台架设备口常驻（2026-12-02）：模拟电表/模拟集中器开机即开，
+        # 让 STA 上电就能扫到表、CCO 上电就能锁档位。后台线程，失败只记日志。
+        from .bench_keepalive import install as _install_keepalive
+        _install_keepalive(app)
         yield
 
     app = FastAPI(
@@ -416,6 +420,23 @@ def create_workbench_app(
             _simeter_sub = simeter_factory()
         app.mount("/api/simeter", _simeter_sub, name="simeter")
         app.state.simeter_mounted = True
+
+        # 台架设备口常驻用（2026-12-02）：模拟电表开机即开，供 STA 上电扫表。
+        _svc = getattr(getattr(_simeter_sub, "state", None), "simeter_service", None)
+        if _svc is not None:
+            def _simeter_status() -> dict:
+                return _svc.status()
+
+            def _simeter_open_mapping(mapping_id: str) -> dict:
+                from sim_meter.api import OpenSpec
+                return _svc.open(OpenSpec(mapping_id=mapping_id, parity="N"))
+
+            def _simeter_close() -> dict:
+                return _svc.close()
+
+            app.state.simeter_status = _simeter_status
+            app.state.simeter_open_mapping = _simeter_open_mapping
+            app.state.simeter_close = _simeter_close
     except Exception as exc:  # pragma: no cover - 依赖缺失降级
         app.state.simeter_mounted = False
         app.state.simeter_error = str(exc)
@@ -527,6 +548,11 @@ def create_workbench_app(
     _simcon_close = getattr(getattr(_simcon_sub, "state", None), "simcon_close_io", None)
     _simcon_current_port = getattr(
         getattr(_simcon_sub, "state", None), "simcon_current_port", None)
+    # 台架设备口常驻用（2026-12-02）：把 simcon 的开/关/当前口转出到工作台 state，
+    # 常驻与手动开关都从这里取，不另建一套串口逻辑。
+    app.state.simcon_open_io = _simcon_open
+    app.state.simcon_close_io = _simcon_close
+    app.state.simcon_current_port = _simcon_current_port
     _simcon_adapter = None
     if _simcon_open is not None and _simcon_close is not None:
         try:
@@ -579,6 +605,13 @@ def create_workbench_app(
     from .simeter_port_api import create_simeter_port_router
 
     app.include_router(create_simeter_port_router())
+
+    # ---- 3.9 台架设备口常驻：观察与手动开关（用户可自主关掉串口转其他用途）----
+    from .bench_keepalive import create_bench_keepalive_router
+
+    app.include_router(create_bench_keepalive_router(
+        lambda: getattr(app.state, "bench_keepalive", None),
+    ))
 
     # ---- 4. 编排路由 ----
     app.include_router(orchestration_router)

@@ -698,3 +698,37 @@ def test_default_wait_does_not_really_sleep_when_clock_injected():
     assert result.state == "unknown", result.detail
     assert clock.now == pytest.approx(300.0)       # 虚拟时间走满 300 秒
     assert elapsed < 1.0, "注入 clock/sleep 后不许真 sleep：实测 %.3fs" % elapsed
+
+
+def test_judge_topology_explicit_sta_count_bypasses_archive_pool():
+    """显式期望 STA 数：只要关心的 STA 在网即达标，不受无关档案拖累（2026-12-02）。
+
+    现场：CCO 档案池全局共用，残留 5 条；台架只有 1 块测试 STA。
+    按档案池口径门槛=5 必然判 fail，而组网其实完全正常。
+    """
+    probe = {
+        "archive": {"total": 5, "state": "answered"},
+        "topology": {"total": 2, "masters": 1, "state": "answered", "answered": 2},
+    }
+    # 显式期望 1 个 STA → 在网 1 即达标
+    state, detail, actual = nwk.judge_topology(probe, expect_sta_count=1)
+    assert state == nwk.FACT_YES, detail
+    assert actual["门槛"] == 1
+    assert actual["门槛来源"] == "用例显式期望 STA 数"
+    assert "档案池另有 5 条" in detail
+
+    # 不带显式期望 → 保持原严格口径（档案池 5 条 → 门槛 5 → 不达标）
+    state2, detail2, actual2 = nwk.judge_topology(probe)
+    assert state2 == nwk.FACT_NO, detail2
+    assert actual2["门槛"] == 5
+    assert actual2["门槛来源"] == "档案数 × 比例"
+
+
+def test_judge_topology_explicit_sta_count_still_fails_when_short():
+    """显式期望也不能放宽到「少于期望也算过」：期望 2、实际在网 1 → 不达标。"""
+    probe = {
+        "archive": {"total": 5, "state": "answered"},
+        "topology": {"total": 2, "masters": 1, "state": "answered", "answered": 2},
+    }
+    state, detail, _actual = nwk.judge_topology(probe, expect_sta_count=2)
+    assert state == nwk.FACT_NO, detail

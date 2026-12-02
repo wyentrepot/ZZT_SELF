@@ -273,12 +273,17 @@ def create_simcon_app(prefix: str = "/api/simcon", resource_registry: SerialReso
             return _holder["io"]
 
     def _auto_ack_responder() -> Responder:
-        """常驻自动应答器：只对「模块主动上报」回确认（06H-F230 采集上报、
-        06H-F3 工况变动、03H-F10 运行模式 → 00H-F1），并压制查询类帧。
+        """常驻自动应答器：模块主动上报回确认，**外加 14H-F2 时钟应答**。
 
-        06H-F230 为主动上报，必须确认防 CCO 重复上报（用户拍板 2026-11-02，
-        与 F1/F3/F4/F5 同类口径）；REQS-0037 的入库/分桶能力不变。
-        查询/配置类帧的显式应答仍由 step 内的完整 responder 处理。
+        06H-F230 采集上报、06H-F3 工况变动、03H-F10 运行模式 → 00H-F1（用户拍板
+        2026-11-02，防 CCO 重复上报）；REQS-0037 的入库/分桶能力不变。
+
+        14H-F2（路由请求集中器时钟）必须**常驻**应答（2026-12-02，用户口径）：
+        CCO 上电后靠「哪个波特率下收到 14H-F2 的应答」判定本地总线档位
+        （日志特征 aps_bpsCheck_state.c、bps 9600/115200 轮换 + bpsCheck_state0
+        trycnt 递增）。没有这个应答，CCO 会一直 bpsCheck 换档、永远认不到模拟
+        集中器，表现为「下行帧收得到、上行应答一条也收不到」——这正是自动应答
+        要解决的问题（原来 14F2 只在 step 内的规则表里，平时不生效）。
         """
         return Responder(override_rules=[
             {"id": "autoack.06f230", "match": {"afn": 0x06, "fn": 230},
@@ -287,6 +292,9 @@ def create_simcon_app(prefix: str = "/api/simcon", resource_registry: SerialReso
              "reply": {"afn": 0x00, "fn": 1, "format": "local"}},
             {"id": "autoack.03f10", "match": {"afn": 0x03, "fn": 10},
              "reply": {"afn": 0x00, "fn": 1, "format": "local"}},
+            # 波特率档位判据：回 14H-F2 + 6 字节 BCD 当前时间
+            {"id": "autoack.14f2", "match": {"afn": 0x14, "fn": 2},
+             "reply": {"afn": 0x14, "fn": 2, "userdata_builder": "clock"}},
         ], builtin=False)
 
     def _io_mismatch(io: SerialIO, resolved: dict[str, Any]) -> bool:
