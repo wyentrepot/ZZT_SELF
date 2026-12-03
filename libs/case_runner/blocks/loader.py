@@ -185,6 +185,9 @@ METER_ADDR_LIST_KEY = "meter_addrs"
 DEFAULT_ADDR_PARAM_NAMES = frozenset({METER_ADDR_KEY, METER_ADDR_LIST_KEY})
 PARAMS_SCHEMA_KEY = "params_schema"
 
+#: 组网门槛的「本次关心 STA 数」参数名（``nwk.topology`` 用）
+EXPECT_STA_COUNT_KEY = "expect_sta_count"
+
 
 def _placeholder_addr() -> str | None:
     """``null`` 占位解析出的默认地址；读不到默认值 → ``None``（保留原样）。
@@ -194,6 +197,19 @@ def _placeholder_addr() -> str | None:
     """
 
     return defaults.default_meter_addr() or None
+
+
+def _placeholder_sta_count() -> int | None:
+    """``expect_sta_count: null`` 解析出的台架 STA 块数；读不到 → ``None``（保留原样）。
+
+    与地址占位同一套机制（2026-12-03）：用例不写这个参数时，走台架配置
+    ``case_defaults.json: bench_sta_count``。这样「同一台架换个用例结论就反过来」
+    的坑在**声明层**就消掉，不靠每条用例记得声明。
+    读不到（配置缺失 / 非法）→ ``None``，由块沿用原「档案数 × 比例」口径。
+    """
+
+    count = defaults.default_expect_sta_count()
+    return count if count > 0 else None
 
 
 def _resolve_param_entry(name: str, entry: Mapping[str, Any]) -> dict[str, Any]:
@@ -239,7 +255,7 @@ def _resolve_params_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _resolve_defaults(node: Any) -> Any:
-    """递归解析：键名命中地址占位 → 默认地址；``params_schema`` → 逐参数解析。"""
+    """递归解析：键名命中占位 → 对应默认值；``params_schema`` → 逐参数解析。"""
 
     if isinstance(node, Mapping):
         resolved: dict[str, Any] = {}
@@ -252,6 +268,9 @@ def _resolve_defaults(node: Any) -> Any:
                     _placeholder_addr() if item is None else _resolve_defaults(item)
                     for item in value
                 ]
+            elif key == EXPECT_STA_COUNT_KEY and value is None:
+                # 组网门槛：用例没声明就走台架配置（读不到则留 None，块按原口径）
+                resolved[key] = _placeholder_sta_count()
             elif key == PARAMS_SCHEMA_KEY and isinstance(value, Mapping):
                 resolved[key] = _resolve_params_schema(value)
             else:

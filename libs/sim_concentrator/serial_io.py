@@ -350,6 +350,8 @@ class SerialIO:
         self._rx_seq = 0
         self._rx_dropped = 0
         self._open = False
+        #: 打开时解析到的真实设备节点（``handle_state`` 用它比对软链是否被重建过）
+        self._device_realpath = ""
         self._auto_responder = auto_responder
 
     # -- 生命周期 -------------------------------------------------------
@@ -402,6 +404,12 @@ class SerialIO:
                 timeout=self.timeout,
                 write_timeout=self.write_timeout,
             )
+            # 记住**打开那一刻**这个口真正指向哪个设备节点：软链后来重建过就能比对出来
+            # （通道假死自检的依据，见 handle_state）。
+            try:
+                self._device_realpath = os.path.realpath(self.port) if self.port else ""
+            except OSError:
+                self._device_realpath = ""
             self._open = True
             self._read_stop.clear()
             self._read_thread = threading.Thread(
@@ -432,6 +440,65 @@ class SerialIO:
 
     def is_open(self) -> bool:
         return self._open
+
+    # -- 句柄有效性（通道假死自检，2026-12-03） ---------------------------
+    #
+    # 实测症状（2026-12-03）：串口桥把端口重建过（软链换到新 pts），工作台进程
+    # 仍握着**重建前**的旧句柄。桥侧 `state=streaming`、`client_connected=true`，
+    # 一切看着正常；工作台一写就 `[Errno 5] Input/output error`，而**同一时刻**
+    # 手工往软链写一帧，CCO 立刻应答。用例把这个报成 blocked，看起来像「用例坏了」。
+    #
+    # 所以「是否打开」不能只信 self._open 这个布尔值，还要问一句：
+    # **我手里这个句柄，是不是还指向软链现在指向的那个设备？**
+
+    def handle_target(self) -> str:
+        """本对象打开时用的**设备节点真实路径**（解析软链后的）；取不到 → ``""``。"""
+
+        target = getattr(self, "_device_realpath", "")
+        if target:
+            return target
+        try:
+            return os.path.realpath(self.port) if self.port else ""
+        except OSError:
+            return ""
+
+    def link_target(self) -> str:
+        """``self.port`` 这条软链**现在**指向什么；符号链接断了 → ``""``。"""
+
+        try:
+            return os.path.realpath(self.port) if self.port else ""
+        except OSError:
+            return ""
+
+    def handle_state(self) -> Dict[str, Any]:
+        """句柄健康体检：``{"state": ok|stale|closed|error, "detail": 人话, ...}``。
+
+        ``stale`` 就是「桥说连着、其实这个句柄已经指向别的设备（或已断）」——
+        这是必须主动重建的那种假活，绝不能让上层把它当成正常通道。
+        """
+
+        state = "closed"
+        detail = "串口未打开"
+        current = self.link_target()
+        held = self.handle_target()
+        if self._open:
+            try:
+                still_open = bool(self._ser is not None and self._ser.is_open)
+            except Exception:  # noqa: BLE001 - 驱动异常不能让体检本身崩
+                still_open = False
+            if not still_open:
+                state, detail = "stale", "句柄已失效（驱动报未打开），但工作台仍认为在用"
+            elif held and current and held != current:
+                state = "stale"
+                detail = ("句柄指向旧设备（打开时 %s，现在软链指向 %s）："
+                          "端口被重建过，需要重建通道" % (held, current))
+            elif not current:
+                state, detail = "stale", "软链 %s 已断（端口被拆除或重建中）" % self.port
+            else:
+                state = "ok"
+                detail = "句柄指向当前设备 %s" % current
+        return {"state": state, "detail": detail, "held": held, "current": current,
+                "port": self.port}
 
     # -- 读线程 ----------------------------------------------------------
     def _run(self) -> None:

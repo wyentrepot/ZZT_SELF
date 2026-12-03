@@ -126,6 +126,7 @@ from case_runner.blocks.common import (  # noqa: F401 - 下面一并对旧调用
 )
 from case_runner.core.executor import BlockResult
 from case_runner.core.planner import FactValue
+
 from case_runner.core.expect import (
     OBS_BENCH_UNREACHABLE,
     OBS_INCOMPLETE,
@@ -252,11 +253,9 @@ REGISTRATION_VALUE_KEYS = ("duration", "retry", "slices")
 REGISTRATION_VALUE_RANGE = {"duration": (0, 0xFFFF), "retry": (0, 0xFF), "slices": (0, 0xFF)}
 _TIME_PARTS = ("sec", "min", "hour", "day", "mon", "year")
 
-
 # --------------------------------------------------------------------------- #
 # 11H-F5 四参处理
 # --------------------------------------------------------------------------- #
-
 
 def time6_to_digits(value: Any) -> Tuple[Optional[str], str]:
     """6 字节 BCD 时间 hex（``"000000000126"``）→ 构帧器的 ``"SSMMHHDDMMYY"`` 数字串。
@@ -277,7 +276,6 @@ def time6_to_digits(value: Any) -> Tuple[Optional[str], str]:
             return None, "time6 含非 BCD 半字节（%r），BCD 每位必须 0~9：%r" % (pair, value)
         digits.append(pair)
     return "".join(digits), ""
-
 
 def registration_time_params(action: Mapping[str, Any]) -> Tuple[Optional[Dict[str, Any]], str]:
     """把三种时间写法归一成构帧器要的 ``{"time": ...}`` 或分项字典。"""
@@ -307,7 +305,6 @@ def registration_time_params(action: Mapping[str, Any]) -> Tuple[Optional[Dict[s
         "缺少必填参数 time6（6 字节 BCD 时间 hex，如 000000000126；"
         "也接受 time=\"SSMMHHDDMMYY\" 或 sec/min/hour/day/mon/year 分项）"
     )
-
 
 def registration_payload(action: Mapping[str, Any]) -> Tuple[Optional[Dict[str, Any]], str]:
     """11H-F5 全参构造：四参齐给才放行，缺哪个点名哪个（下发前失败）。"""
@@ -341,11 +338,9 @@ def registration_payload(action: Mapping[str, Any]) -> Tuple[Optional[Dict[str, 
     payload.update(values)
     return payload, ""
 
-
 # --------------------------------------------------------------------------- #
 # 等待轮询基础设施（只读 + 可注入）
 # --------------------------------------------------------------------------- #
-
 
 def format_seconds(value: Any) -> str:
     """等待时长 → 人读秒数：整数秒不带小数点（detail 里统一写「等了 N 秒」）。"""
@@ -354,7 +349,6 @@ def format_seconds(value: Any) -> str:
     if abs(seconds - rounded) < 1e-6:
         return "%d" % int(rounded)
     return "%.1f" % seconds
-
 
 def readonly_violations(steps: Any) -> List[str]:
     """检查一组步骤里有没有**非只读**帧，返回违例说明（空列表 = 全是只读查询）。
@@ -379,13 +373,11 @@ def readonly_violations(steps: Any) -> List[str]:
             )
     return violations
 
-
 def _first_callable(*candidates: Any) -> Optional[Callable]:
     for candidate in candidates:
         if callable(candidate):
             return candidate
     return None
-
 
 def poll_hooks(action: Mapping[str, Any], cap: Any = None) -> Tuple[Callable, Callable]:
     """解析注入的 ``(clock, sleep)``：块参数 → 能力对象属性 → 模块默认（真实时钟）。
@@ -402,7 +394,6 @@ def poll_hooks(action: Mapping[str, Any], cap: Any = None) -> Tuple[Callable, Ca
         _sleep,
     )
     return clock, sleeper
-
 
 def poll_snapshot(
     probe: Callable[[], Any],
@@ -460,7 +451,6 @@ def poll_snapshot(
         if interval > 0:
             pause(interval)
 
-
 def waited_text(loop: Mapping[str, Any], *, tail: str = "") -> str:
     """轮询结果的统一 detail 后缀：「（等了 N 秒{:tail}，只读探测 K 次）」。"""
     return "（等了 %s 秒%s，只读探测 %d 次）" % (
@@ -468,7 +458,6 @@ def waited_text(loop: Mapping[str, Any], *, tail: str = "") -> str:
         tail,
         int(loop.get("attempts") or 0),
     )
-
 
 def merge_evidence_ids(*groups: Any) -> List[str]:
     """合并多轮探测的 job/证据 id（去重保序，人工复核时能一路翻回去）。"""
@@ -480,7 +469,6 @@ def merge_evidence_ids(*groups: Any) -> List[str]:
                 merged.append(text)
     return merged
 
-
 def _snapshot_unavailable(snapshot: Any) -> bool:
     """快照是不是「台架/能力不可用」（等待无意义，直接 skipped）。"""
     if not isinstance(snapshot, Mapping):
@@ -489,11 +477,9 @@ def _snapshot_unavailable(snapshot: Any) -> bool:
         return True
     return str(snapshot.get("block_state") or "") == BLOCK_SKIPPED
 
-
 # --------------------------------------------------------------------------- #
 # 10H-F21 网络拓扑（入网权威判据）
 # --------------------------------------------------------------------------- #
-
 
 def required_topology_count(archive_total: Any, min_ratio: Any = DEFAULT_MIN_RATIO) -> Optional[int]:
     """节点总数量门槛 = ``ceil(档案数 × min_ratio)``；输入非法 → ``None``（不猜）。
@@ -507,7 +493,6 @@ def required_topology_count(archive_total: Any, min_ratio: Any = DEFAULT_MIN_RAT
     if ratio <= 0 or ratio > 1:
         return None
     return int(math.ceil(archive_total * ratio - 1e-9))
-
 
 def topo_node_index_of(name: Any) -> Optional[int]:
     """``节点3地址`` / ``节点3网络拓扑`` → ``3``（其它名字 → ``None``）。
@@ -523,7 +508,6 @@ def topo_node_index_of(name: Any) -> Optional[int]:
         if rest.endswith(suffix):
             return int_of(rest[: -len(suffix)])
     return None
-
 
 def topo_nodes_of(parsed: Any) -> List[Dict[str, Any]]:
     """10H-F21 上行逐节点记录 → ``[{addr, topology, role, master}]``。
@@ -550,14 +534,12 @@ def topo_nodes_of(parsed: Any) -> List[Dict[str, Any]]:
         slots[index]["master"] = TOPO_ROLE_MASTER in value
     return [dict(slots[index]) for index in order]
 
-
 def _first_int_item(parsed: Any, names: Sequence[str]) -> Optional[int]:
     for name in names:
         value = int_of(item_value(parsed, name))
         if value is not None:
             return value
     return None
-
 
 def topology_snapshot(
     *,
@@ -665,10 +647,8 @@ def topology_snapshot(
         "step": step,
     }
 
-
 #: 翻页拉全的页数上限（§8.1-2：按总数翻页取全；上限防无限翻页）
 DEFAULT_TOPO_MAX_PAGES = 8
-
 
 def topology_snapshot_paged(
     *,
@@ -756,14 +736,12 @@ def topology_snapshot_paged(
         "detail": detail,
     }
 
-
 def _collected_index_count(snapshot: Mapping[str, Any]) -> int:
     """首页已取的节点记录数（按本次应答数优先，逐节点记录兜底）。"""
     answered = int_of(snapshot.get("answered"))
     if answered is not None and answered >= 0:
         return answered
     return len([n for n in (snapshot.get("nodes") or []) if isinstance(n, Mapping)])
-
 
 def judge_topology(
     probe: Any,
@@ -804,10 +782,19 @@ def judge_topology(
     archive_total = archive.get("total") if isinstance(archive.get("total"), int) else None
     total = topology.get("total") if isinstance(topology.get("total"), int) else None
     masters = topology.get("masters") if isinstance(topology.get("masters"), int) else 0
-    # 台架口径（2026-12-02 用户拍板）：CCO 档案池是**全局共用**的，历史残留会把
-    # 「档案数 × 98%」门槛顶得很高；而台架上常常只有 1 块测试 STA。
-    # 这时用例可显式声明「本次只关心 N 个 STA」——只要这 N 个在网即算达标，
-    # 不再被无关档案拖累。不声明则维持原来的档案池口径（严格，不变）。
+    # 台架口径（2026-12-02 首次拍板，2026-12-03 改成台架级默认）
+    # ------------------------------------------------------------------
+    # CCO 档案池是**全局共用**的，历史残留会把「档案数 × 98%」门槛顶得很高；
+    # 而台架上常常只有 1 块测试 STA —— 于是「在网 1 / 门槛 3」必然 fail。
+    #
+    # 第一版让**用例显式声明** ``expect_sta_count``。实测证明这不可靠：只有
+    # ``nwk_join`` 声明了，``meter_daily`` 没声明，同一台架换条用例结论就反过来
+    # （组网判 pass、抄表判 fail）。靠「每条用例记得写」= 靠人记住，正是要消灭的坑。
+    #
+    # 因此改为**三层取值，默认走台架配置**（解析在块入口做，本函数保持纯函数）：
+    #   ① 用例显式声明 ``expect_sta_count``（单条用例要更严/更松时用它）
+    #   ② 台架配置 ``case_defaults.json: bench_sta_count``（本台架有几块测试 STA）
+    #   ③ 都没有 → 沿用「档案数 × min_ratio」原口径（严格，向后兼容）
     explicit_expect = coerce_int(expect_sta_count, 0)
     required = (explicit_expect if (explicit_expect and explicit_expect > 0)
                 else required_topology_count(archive_total, min_ratio))
@@ -870,11 +857,9 @@ def judge_topology(
         )
     return verdict, detail, actual
 
-
 # --------------------------------------------------------------------------- #
 # 块执行体
 # --------------------------------------------------------------------------- #
-
 
 def block_route_restart(params: Any, ctx: Any = None) -> BlockResult:
     """``nwk.route_restart``：12H-F1 启动路由（重新组网），判据 = 00H-F1 确认。"""
@@ -927,7 +912,6 @@ def block_route_restart(params: Any, ctx: Any = None) -> BlockResult:
         % (BLOCK_ROUTE_RESTART, verdict["detail"]),
         evidence_ids=job_ids,
     )
-
 
 def block_active_registration(params: Any, ctx: Any = None) -> BlockResult:
     """``nwk.active_registration``：11H-F5 激活从节点主动注册，判据 = 00H-F1 确认。
@@ -1003,7 +987,6 @@ def block_active_registration(params: Any, ctx: Any = None) -> BlockResult:
         evidence_ids=job_ids,
     )
 
-
 def block_archive_count(params: Any, ctx: Any = None) -> BlockResult:
     """``nwk.archive_count``：10H-F1 查**路由档案中的从节点数量**，判据 = 档案数 ≥ ``min``。
 
@@ -1069,7 +1052,6 @@ def block_archive_count(params: Any, ctx: Any = None) -> BlockResult:
         evidence_ids=job_ids,
     )
 
-
 def block_onnet_count(params: Any, ctx: Any = None) -> BlockResult:
     """**兼容别名** ``nwk.onnet_count`` → 内部委托 :func:`block_archive_count`。
 
@@ -1089,7 +1071,6 @@ def block_onnet_count(params: Any, ctx: Any = None) -> BlockResult:
         assertion=result.assertion,
     )
 
-
 def _topo_observation_result(
     observation: Observation,
     *,
@@ -1105,7 +1086,6 @@ def _topo_observation_result(
         evidence_ids=list(evidence),
         facts=dict(facts or {}),
     )
-
 
 def block_topology(params: Any, ctx: Any = None) -> BlockResult:
     """``nwk.topology``：10H-F21 查网络拓扑，**只报观测不判定**（REQS-0044 §4.2）。
@@ -1170,7 +1150,8 @@ def block_topology(params: Any, ctx: Any = None) -> BlockResult:
             detail=detail,
         )
     master_included = flag_of(action.get("master_included"), False)
-    # 用例可显式声明「本次只关心 N 个 STA 在网」，绕开全局档案池门槛（2026-12-02）
+    # 「本次只关心 N 块 STA 在网」：声明层已把 null 解析成台架配置值（见 loader），
+    # 本块只管用那份值；不读配置、保持可直接单测。
     expect_sta_count = action.get("expect_sta_count")
     wait_s = coerce_float(action.get("wait_s"), DEFAULT_WAIT_TOPOLOGY)
     interval = coerce_float(action.get("poll_interval_s"), DEFAULT_POLL_INTERVAL)
@@ -1308,7 +1289,6 @@ def block_topology(params: Any, ctx: Any = None) -> BlockResult:
         detail=detail, evidence=job_ids, facts=facts,
     )
 
-
 def block_nodes_online(params: Any, ctx: Any = None) -> BlockResult:
     """``nwk.nodes_online``：判**真实在网/可达**节点数（两路只读证据交叉）。
 
@@ -1430,7 +1410,6 @@ def block_nodes_online(params: Any, ctx: Any = None) -> BlockResult:
         actual=readings,
     )
 
-
 def block_route_status(params: Any, ctx: Any = None) -> BlockResult:
     """``nwk.route_status``：10H-F4 查路由运行状态（学习态按协议语义分层，不直接判 FAIL）。
 
@@ -1542,7 +1521,6 @@ def block_route_status(params: Any, ctx: Any = None) -> BlockResult:
         actual=actual,
     )
 
-
 # --------------------------------------------------------------------------- #
 # 注册
 # --------------------------------------------------------------------------- #
@@ -1556,7 +1534,6 @@ _BLOCKS = {
     BLOCK_NODES_ONLINE: block_nodes_online,
     BLOCK_ROUTE_STATUS: block_route_status,
 }
-
 
 def register_blocks(*, replace: bool = False) -> None:
     """注册本模块的块执行体（幂等；同 id 被别的执行体占用则抛 ``Duplicate``）。"""
@@ -1572,14 +1549,11 @@ def register_blocks(*, replace: bool = False) -> None:
             unregister_block(block_id)
         register_block(block_id, fn)
 
-
 register_blocks()
-
 
 def register() -> None:
     """兼容 ``case_runner.blocks.loader.register_domain_modules`` 的约定入口。"""
     register_blocks()
-
 
 __all__ = [
     "BLOCK_ROUTE_RESTART",

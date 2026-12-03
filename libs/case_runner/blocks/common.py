@@ -2204,7 +2204,13 @@ def judge_simeter(capability: SimeterCapability, *,
 
 def judge_simcon(capability: SimconCapability, *,
                  require_port_open: bool = False) -> FactValue:
-    """模拟集中器台架判定（唯一一份）。口径与 :func:`judge_simeter` 对齐。"""
+    """模拟集中器台架判定（唯一一份）。口径与 :func:`judge_simeter` 对齐。
+
+    通道假死自检（2026-12-03）：``open=true`` 只说明「工作台以为它在用」。
+    端口被重建过之后，工作台手里的旧句柄写不动（``[Errno 5]``），而桥侧仍报
+    ``streaming`` —— 这时若判 ``yes``，用例会一路跑到第一步才失败，报出来像
+    「用例坏了」。因此句柄 ``stale`` 一律判 ``no``，并把「该重建哪个口」写进 detail。
+    """
     try:
         status = capability.status()
     except Exception as exc:  # noqa: BLE001
@@ -2213,8 +2219,17 @@ def judge_simcon(capability: SimconCapability, *,
     if not status.get("ok"):
         return _unknown_from_error("simcon", status)
     is_open = bool(status.get("open"))
+    handle = status.get("handle") if isinstance(status.get("handle"), dict) else {}
+    handle_state = str(handle.get("state") or "")
     detail = "simcon 在线（串口=%s mapping_error=%s）" % (
         status.get("port") if is_open else "未打开", status.get("mapping_error") or "-")
+    if is_open and handle_state == "stale":
+        return FactValue(
+            state=FACT_NO,
+            detail="simcon 通道假死：%s —— 请重建该口（关掉再打开 simcon）后重试"
+                   % (handle.get("detail") or "句柄指向的已不是当前端口"),
+            evidence=[detail],
+        )
     if require_port_open and not is_open:
         return FactValue(state=FACT_NO,
                          detail="simcon 可达但串口未打开（会话不在线）", evidence=[detail])

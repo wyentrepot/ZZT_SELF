@@ -219,6 +219,37 @@ def default_meter_addr() -> str:
     return ""
 
 
+def default_bench_sta_count() -> int:
+    """台架上「本次测试涉及的 STA 块数」；读不到 / 非法 → ``0``（= 沿用档案池口径）。
+
+    为什么有这个配置（2026-12-03 用户拍板）
+    --------------------------------------
+    CCO 的档案池是**全局共用**的：历史残留档案会把「档案数 × 98%」门槛顶到很高，
+    而台架上常常只有 1 块测试 STA —— 于是「在网 1 / 门槛 3」必然判 fail，同一台架
+    跑 ``nwk_join``（显式声明了 1）判 pass、跑 ``meter_daily``（没声明）判 fail，
+    换个用例结论就反过来。
+
+    **修法不是让每条用例各自记得声明**（那正是踩坑的来源），而是把「本台架有几块
+    测试 STA」写进台架配置：``case_defaults.json`` 的 ``bench_sta_count``。
+    声明里显式给了 ``expect_sta_count`` 仍以声明为准（单条用例要更严/更松时可用）。
+
+    非法值（负数、非整数、0）→ ``0``，即**不改变**原有档案池口径，绝不猜。
+    """
+
+    value = default_for("bench_sta_count", 0)
+    try:
+        count = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return count if count > 0 else 0
+
+
+def default_expect_sta_count() -> int:
+    """组网门槛用的「本次关心 STA 数」：优先台架配置，读不到 → ``0``（走档案池口径）。"""
+
+    return default_bench_sta_count()
+
+
 def default_mapping_id(role: str) -> str:
     """按逻辑口角色取默认 ``mapping_id``（``simcon`` / ``simeter`` / ``sta``）。
 
@@ -258,6 +289,8 @@ __all__ = [
     "load_defaults",
     "default_for",
     "default_meter_addr",
+    "default_bench_sta_count",
+    "default_expect_sta_count",
     "default_mapping_id",
     "defaults_sources",
     "reset_cache",

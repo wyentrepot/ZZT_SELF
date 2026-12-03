@@ -3608,7 +3608,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     sub = parser.add_subparsers(
-        dest="cmd", required=True, metavar="{list,show,run,probe,check}"
+        dest="cmd", required=True, metavar="{list,show,run,do,probe,check}"
     )
 
     lp = sub.add_parser(
@@ -3676,6 +3676,31 @@ def build_parser() -> argparse.ArgumentParser:
     _add_data_dir(rp)
     _add_json(rp)
 
+    dp = sub.add_parser(
+        "do",
+        help="按场景名跑用例（如 do 组网抄表）——自动选用例、带预算、带默认参数",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=EXIT_CODE_HELP,
+    )
+    dp.add_argument("scenario", metavar="SCENARIO",
+                    help="场景名：join_meter（组网抄表）/ first_join（首次组网）/ "
+                         "daily（日常抄表）/ bench_only（台架自检），中文别名也认")
+    dp.add_argument("--params", default=None, metavar="JSON",
+                    help='覆盖入参，如 \'{"meter_addr":"123456789012"}\'；不给就用台架默认值')
+    dp.add_argument("--stop-on-fail", action="store_true",
+                    help="首个非通过用例即停（场景默认已停，此开关保留供显式声明）")
+    dp.add_argument("--timeout", type=float, default=None, metavar="SEC",
+                    help="整轮总预算（秒）；不给就用场景建议值（组网抄表 900 / 首次组网 2400）")
+    dp.add_argument("--no-preflight", action="store_true",
+                    help="跳过运行前预检（诊断用）")
+    dp.add_argument("--keep-runs", type=int, default=None, metavar="N",
+                    help="证据保留轮数（默认 30）")
+    dp.add_argument("--verbose", action="store_true",
+                    help="追加开发者详情（块执行明细 / 断点块名）")
+    _add_base_url(dp)
+    _add_data_dir(dp)
+    _add_json(dp)
+
     pp = sub.add_parser(
         "probe",
         help="逐块 / 逐事实自检（无台架时全部 unknown，绝不判 pass）",
@@ -3738,6 +3763,64 @@ def _emit_error(
         _print(env.err, "  - %s" % problem)
 
 
+def cmd_do(args: argparse.Namespace, bundle: Bundle, env: Env) -> int:
+    """按**场景名**跑用例（REQS-0046 需求点 1：一句话入口）。
+
+    与 ``cmd_run`` 的关系：本命令只做「场景 → 用例 id + 预算」的翻译，翻译完
+    **原样复用** ``cmd_run`` 的整条链路（冻结入参 → 预检 → 限额执行 → 落盘 → 出结论）。
+    因此判据、四态语义、证据格式与 ``run`` 完全一致，不存在第二套结论口径。
+
+    为什么要有这一层（实测来源）
+    --------------------------
+    用户说「测一条组网抄表」，AI 要做的判断是：读哪个技能 → 台架在不在 → 13 条近似
+    标题里挑哪条 → 要不要复位 → 组网等多少秒 → 表地址用哪个 → 门槛参数补不补。
+    七组判断里任何一组漏了就跑歪，还容易挑错用例往台架上发帧。这一层把前五组收进
+    映射表，后两组交给台架配置与声明默认值（``case_defaults.json``）。
+    """
+
+    from case_runner.core.scenarios import (
+        SCENARIO_TIMEOUTS,
+        UnknownScenario,
+        scenario_summary,
+    )
+
+    name = str(getattr(args, "scenario", "") or "")
+    try:
+        summary = scenario_summary(name)
+    except UnknownScenario as exc:
+        raise UsageError([str(exc)]) from exc
+
+    # 场景里的用例必须真的存在：声明被改名/删掉时要**当场**报错，
+    # 不能带着一个不存在的 id 进执行链（那样错误会晚好几层才冒出来）。
+    missing = [cid for cid in summary["case_ids"] if cid not in bundle.cases_by_id]
+    if missing:
+        raise UsageError(
+            ["场景 %r 引用了未声明的用例：%s" % (summary["scenario"], "、".join(missing))]
+        )
+
+    if not env.json:
+        _print(env.out, "场景：%s —— %s" % (summary["scenario"], summary.get("title") or ""))
+        if summary.get("desc"):
+            _print(env.out, "  %s" % summary["desc"])
+        _print(env.out, "  用例：%s" % " → ".join(summary["case_ids"]))
+        if summary.get("notes"):
+            _print(env.out, "  注意：%s" % summary["notes"])
+
+    # 预算：调用方没显式给 --timeout 时用场景建议值（等待型用例默认 600s 不够）
+    if not getattr(args, "timeout", None):
+        suggested = SCENARIO_TIMEOUTS.get(summary["scenario"])
+        if suggested:
+            args.timeout = suggested
+            if not env.json:
+                _print(env.out, "  整轮预算：%g 秒（场景建议）" % suggested)
+
+    # 翻译完就交给 run 的整条链路：不复制判定逻辑，不另起一套结论口径。
+    args.case = list(summary["case_ids"])
+    args.suite = None
+    args.case_file = None
+    return cmd_run(args, bundle, env)
+
+
 # --------------------------------------------------------------------------- #
 # main
 # --------------------------------------------------------------------------- #
@@ -3746,6 +3829,7 @@ _HANDLERS = {
     "list": cmd_list,
     "show": cmd_show,
     "run": cmd_run,
+    "do": cmd_do,
     "probe": cmd_probe,
     "check": cmd_check,
 }

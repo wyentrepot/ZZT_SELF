@@ -17,7 +17,8 @@
       "wait_s": 300.0,
       "poll_interval_s": 2.0,
       "min_ratio": 0.98,
-      "master_included": false
+      "master_included": false,
+      "expect_sta_count": null
     }
   },
   "assert": [

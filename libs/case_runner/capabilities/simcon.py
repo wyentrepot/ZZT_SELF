@@ -204,7 +204,7 @@ class SimconCapability:
     # ------------------------------------------------------ 只读快照/健康 ----
 
     def status(self) -> Dict[str, Any]:
-        """``GET /api/simcon/status``：串口是否已开、当前口、挂起帧数。"""
+        """``GET /api/simcon/status``：串口是否已开、当前口、挂起帧数、句柄是否假活。"""
         result = self._request("GET", "/api/simcon/status",
                                timeout=min(self.timeout, self.probe_timeout))
         if not result["ok"]:
@@ -214,7 +214,10 @@ class SimconCapability:
                 "port_identity": data.get("port_identity"),
                 "mapping_error": data.get("mapping_error"),
                 "pending_frames": data.get("pending_frames"),
-                "session": data.get("session"), "raw": data}
+                "session": data.get("session"),
+                # 通道假死自检（2026-12-03）：{"state": ok|stale|closed, "detail": …}
+                "handle": data.get("handle"),
+                "raw": data}
 
     def lease(self) -> Dict[str, Any]:
         """``GET /api/ai/v2/simcon/lease``：串口闸门快照（提交 verify 前应查）。"""

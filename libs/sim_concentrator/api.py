@@ -565,6 +565,11 @@ def create_simcon_app(prefix: str = "/api/simcon", resource_registry: SerialReso
             "dropped_frames": (io.dropped_frames() if io is not None and
                                hasattr(io, "dropped_frames") else 0),
             "session": journal.info() if journal is not None else None,
+            # 通道假死自检（2026-12-03）：「打开着」不等于「还连着」。
+            # 桥报 streaming、句柄却指向被重建前的旧 pts 时，这里会给出 stale
+            # + 该重建哪个口的说明，上层据此在跑用例之前就报出来。
+            "handle": (io.handle_state() if io is not None and
+                       hasattr(io, "handle_state") else None),
         }
 
     @app.get(f"{prefix}/ports")
