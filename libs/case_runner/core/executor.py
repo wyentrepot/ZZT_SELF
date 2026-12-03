@@ -633,6 +633,13 @@ class BlockRecord:
     self_healed: list[dict[str, Any]] = field(default_factory=list)
     #: 本步的自动决策（D4-4）：块显式导出的 + 执行器从 ``self_healed`` / 轮询读数派生的
     decisions: list[dict[str, Any]] = field(default_factory=list)
+    #: 本步是「因为上游没通过所以没跑」（连带跳过），还是「本步自己就没法跑」。
+    #:
+    #: 为什么要分：两种都记 ``skipped``（既有契约不变），但**不作为结论证据**的只有前者。
+    #: 连带跳过没有新增任何信息，若让它参与「取最严重」，上游明明是「等满无应答」
+    #: （unknown → 说不清），整条用例会被下游的 skipped 抬成 ``blocked``（台架不具备），
+    #: 方向直接带错 —— 2026-12-03 盲测实测：绑表无应答被判 blocked，子代理据此去重启串口桥。
+    carried_skip: bool = False
 
     @property
     def outcome(self) -> str:
@@ -1255,11 +1262,19 @@ def _verdict(records: list[BlockRecord]) -> str:
     - 有 ``fail`` → ``fail``（真失败优先于台架问题）；
     - 有 ``skipped`` → ``blocked``（台架不具备条件，产品没被证伪）；
     - 有 ``unknown`` → ``inconclusive``（说不清）。
+
+    **连带跳过不参与比较**（2026-12-03）：``on_fail=stop`` 的下游步骤只是「没跑」，
+    它对结论不提供任何新信息。若让它参与比较，上游明明是「等满仍无应答」
+    （``unknown`` → 说不清），整条用例会被下游的 ``skipped`` 抬成 ``blocked``
+    （台架不具备），方向带错。实测代价：子代理据此以为台架坏了，去重启串口桥。
+    因此先只用「真正执行过的步骤」聚合；若一条都没有（全是连带跳过），
+    才退回全量记录，保持原行为。
     """
 
     if not records:
         return OUTCOME_INCONCLUSIVE
-    return aggregate_verdict(record.outcome for record in records)
+    effective = [r for r in records if not r.carried_skip] or records
+    return aggregate_verdict(record.outcome for record in effective)
 
 
 def _as_assertion(
@@ -1439,6 +1454,9 @@ def execute_case(
                 runnable=False,
                 **step_kwargs,
             )
+            # 连带跳过：块态仍记 skipped（既有契约/断言不变），但标记「本步没跑，
+            # 不新增结论证据」，供 :func:`_verdict` 在聚合时跳过它。
+            record.carried_skip = True
         elif not item.runnable:
             record = _record(
                 item.block_id,

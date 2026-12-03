@@ -1168,3 +1168,44 @@ def test_every_produced_assertion_stays_three_valued() -> None:
     # 但结论层与块级摘要能看到 blocked
     assert result.blocks[1].outcome == OUTCOME_BLOCKED
     assert result.to_dict()["steps"][1]["outcome"] == OUTCOME_BLOCKED
+
+
+# --- 连带跳过不得抬高结论严重度（2026-12-03 盲测实测） ----------------------
+
+
+def test_carried_skip_does_not_upgrade_inconclusive_to_blocked() -> None:
+    """上游「等满无应答」(unknown) + 下游连带跳过 → 结论仍是 inconclusive。
+
+    实测来源：绑表步等满 66 秒无应答（unknown），后面两步因 on_fail=stop 连带跳过
+    （skipped → blocked）。旧聚合取最严重，整条用例报 blocked（台架不具备），
+    子代理据此判断「台架坏了」去重启串口桥——方向全错。连带跳过没跑，不该有结论权重。
+    """
+
+    register_block("a1", lambda params, c: {"state": "unknown", "detail": "等满无应答"})
+    register_block("a2", lambda params, c: {"state": "pass"})
+    register_block("a3", lambda params, c: {"state": "pass"})
+    result = execute_case(make_case(["a1", "a2", "a3"]), ctx(), stop_on_fail=True)
+    # 块态契约不变：下游仍是 skipped
+    assert [b.state for b in result.blocks] == ["unknown", "skipped", "skipped"]
+    # 但结论必须是「说不清」，不是「台架不具备」
+    assert result.verdict == "inconclusive"
+
+
+def test_carried_skip_does_not_upgrade_fail() -> None:
+    """上游真失败 + 下游连带跳过 → 结论仍是 fail（真失败优先，不能被抬成 blocked）。"""
+
+    register_block("f1", lambda params, c: {"state": "fail", "detail": "判据不成立"})
+    register_block("f2", lambda params, c: {"state": "pass"})
+    result = execute_case(make_case(["f1", "f2"]), ctx(), stop_on_fail=True)
+    assert [b.state for b in result.blocks] == ["fail", "skipped"]
+    assert result.verdict == "fail"
+
+
+def test_real_blocked_step_still_wins() -> None:
+    """本步自己跑不了（真 blocked）+ 连带跳过 → 仍是 blocked（别把真台架问题洗掉）。"""
+
+    register_block("k1", lambda params, c: {"state": "pass"})
+    register_block("k2", lambda params, c: {"state": "skipped", "detail": "串口被占"})
+    register_block("k3", lambda params, c: {"state": "pass"})
+    result = execute_case(make_case(["k1", "k2", "k3"]), ctx(), stop_on_fail=True)
+    assert result.verdict == "blocked"
