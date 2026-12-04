@@ -284,6 +284,10 @@ def create_workbench_app(
         # 让 STA 上电就能扫到表、CCO 上电就能锁档位。后台线程，失败只记日志。
         from .bench_keepalive import install as _install_keepalive
         _install_keepalive(app)
+        # 日志保留（2026-12-04）：各类日志只增不减，按目录 500MB 上限从最老删起。
+        # 后台线程，启动后延迟跑一次，之后定期复查；失败只记日志。
+        from .log_retention import install as _install_log_retention
+        _install_log_retention(app)
         yield
 
     app = FastAPI(
@@ -611,6 +615,13 @@ def create_workbench_app(
 
     app.include_router(create_bench_keepalive_router(
         lambda: getattr(app.state, "bench_keepalive", None),
+    ))
+
+    # ---- 3.10 日志保留：查看上限与最近一轮清理结果，可手动触发 ----
+    from .log_retention import create_log_retention_router
+
+    app.include_router(create_log_retention_router(
+        lambda: getattr(app.state, "log_retention", None),
     ))
 
     # ---- 4. 编排路由 ----

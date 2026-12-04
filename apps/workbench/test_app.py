@@ -101,7 +101,7 @@ def test_tool_page_html_no_cache(client):
     r = client.get("/static/pages/module-serial/module-serial.html")
     assert r.status_code == 200
     assert r.headers.get("cache-control") == "no-cache"
-    assert "module-serial.js?v=module-serial-v7" in r.text
+    assert "module-serial.js?v=module-serial-v8" in r.text
 
 
 def test_index_served(client):
