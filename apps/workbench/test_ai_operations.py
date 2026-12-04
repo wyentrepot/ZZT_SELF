@@ -1,6 +1,8 @@
 """AI control authorization and operation service tests."""
 from __future__ import annotations
 
+import json
+
 import copy
 
 import pytest
@@ -566,6 +568,116 @@ def test_registered_artifact_is_persisted_and_never_reads_a_caller_path(tmp_path
     assert OperationStore(storage_path=tmp_path / "operations.json").read_artifact(
         manifest["artifact_id"]
     )["manifest"]["resource"] == "cco-main"
+
+def test_operation_store_prunes_terminal_history_but_keeps_live_work(tmp_path, monkeypatch):
+    """REQS-0048 R1：终态历史按上限裁，活跃任务永不裁，幂等索引跟着清。"""
+    from workbench import ai_store
+
+    monkeypatch.setattr(ai_store, "TERMINAL_KEEP", 5)
+    monkeypatch.setattr(ai_store, "TERMINAL_BYTES_BUDGET", 10 * 1024 * 1024)
+    monkeypatch.setattr(ai_store, "AUDIT_KEEP", 4)
+    path = tmp_path / "operations.json"
+
+    store = ai_store.OperationStore(storage_path=path)
+    done_ids = []
+    for index in range(8):
+        created = store.create("module_send", "ai:test", {"target": {"mapping_id": f"m-{index}"}},
+                               client_request_id=f"req-{index}")
+        store.set_state(created["operation_id"], "succeeded")
+        done_ids.append(created["operation_id"])
+    live = store.create("observation", "ai:test", {"target": {"mapping_id": "cco-main"}})
+    for _ in range(6):
+        store.audit(actor="ai:test", action="noop")
+
+    restored = ai_store.OperationStore(storage_path=path)
+    kept = {item["operation_id"] for item in restored._operations.values()}
+    # 那条没结束的任务，重启后变成 interrupted，但必须还在（不能当垃圾裁掉）
+    assert restored._operations[live["operation_id"]]["state"] == "interrupted"
+    # 终态总数（含这条中断记录）不超过上限 5
+    assert len(kept) <= 5
+    # 最早的三条历史一定被裁，最近的几条一定还在
+    for dropped in done_ids[:3]:
+        assert dropped not in kept
+    assert done_ids[-1] in kept
+    # 被裁记录的幂等键不能还能命中，否则会换回一个不存在的操作
+    assert restored.by_client_request_id("req-0") is None
+    assert restored.by_client_request_id("req-7") is not None
+    # 审计同样按上限裁
+    assert len(restored.audit_entries()) == 4
+
+
+def test_operation_store_byte_budget_caps_oversized_terminal_records(tmp_path, monkeypatch):
+    """REQS-0048 R1：条数管不住体积——大记录要由字节预算继续压。"""
+    from workbench import ai_store
+
+    monkeypatch.setattr(ai_store, "TERMINAL_KEEP", 1000)
+    monkeypatch.setattr(ai_store, "TERMINAL_BYTES_BUDGET", 50_000)
+    path = tmp_path / "operations.json"
+
+    store = ai_store.OperationStore(storage_path=path)
+    for index in range(40):
+        created = store.create("verification_run", "ai:test",
+                               {"request": {"steps": [{"send": {"params": {"data": "AB" * 2000}}}]}})
+        store.set_state(created["operation_id"], "succeeded", result={"echo": "CD" * 2000})
+
+    assert path.stat().st_size <= 50_000 * 3, "字节预算失效，存档没有收敛"
+    assert 0 < len(store._operations) < 40
+
+
+def test_operation_store_prunes_on_load_of_an_oversized_archive(tmp_path, monkeypatch):
+    """老存档（现网一度 73 MB）载入时就要裁，不能等下一次写。"""
+    from workbench import ai_store
+
+    monkeypatch.setattr(ai_store, "TERMINAL_KEEP", 3)
+    monkeypatch.setattr(ai_store, "TERMINAL_BYTES_BUDGET", 10 * 1024 * 1024)
+    path = tmp_path / "operations.json"
+    operations = [
+        {"operation_id": f"op-{index:03d}", "kind": "module_send", "actor": "ai:test",
+         "state": "succeeded", "created_at": f"2026-12-01T00:00:{index:02d}+00:00",
+         "updated_at": f"2026-12-01T00:00:{index:02d}+00:00", "version": 1,
+         "payload": {}, "result": None, "error": None,
+         "client_request_id": None, "idempotency_fingerprint": None,
+         "idempotency_replay_fingerprint": None}
+        for index in range(20)
+    ]
+    path.write_text(json.dumps({"version": 1, "operations": operations, "audit": [], "artifacts": []}),
+                    encoding="utf-8")
+
+    restored = ai_store.OperationStore(storage_path=path)
+    assert len(restored._operations) == 3
+    assert path.stat().st_size < len(operations) * 200  # 已经回落盘
+
+
+def test_interrupted_operations_survive_pruning_with_their_interrupted_state(tmp_path, monkeypatch):
+    """重启时刚被标记 interrupted 的记录，虽然是最"新"的终态，也必须优先留下。"""
+    from workbench import ai_store
+
+    monkeypatch.setattr(ai_store, "TERMINAL_KEEP", 2)
+    monkeypatch.setattr(ai_store, "TERMINAL_BYTES_BUDGET", 10 * 1024 * 1024)
+    path = tmp_path / "operations.json"
+    operations = [
+        {"operation_id": f"op-done-{index}", "kind": "module_send", "actor": "ai:test",
+         "state": "succeeded", "created_at": f"2026-12-01T00:00:0{index}+00:00",
+         "updated_at": f"2026-12-01T00:00:0{index}+00:00", "version": 1,
+         "payload": {}, "result": None, "error": None, "client_request_id": None,
+         "idempotency_fingerprint": None, "idempotency_replay_fingerprint": None}
+        for index in range(5)
+    ]
+    operations.append({
+        "operation_id": "op-inflight", "kind": "observation", "actor": "ai:test",
+        "state": "waiting", "created_at": "2020-01-01T00:00:00+00:00",
+        "updated_at": "2020-01-01T00:00:00+00:00", "version": 1,
+        "payload": {}, "result": None, "error": None, "client_request_id": None,
+        "idempotency_fingerprint": None, "idempotency_replay_fingerprint": None,
+    })
+    path.write_text(json.dumps({"version": 1, "operations": operations, "audit": [], "artifacts": []}),
+                    encoding="utf-8")
+
+    restored = ai_store.OperationStore(storage_path=path)
+    kept = restored._operations
+    assert kept["op-inflight"]["state"] == "interrupted"
+    assert len(kept) == 2
+
 
 def test_corrupt_operation_store_recovers_to_an_empty_writable_store(tmp_path):
     from workbench.ai_store import OperationStore

@@ -436,3 +436,6 @@ data/case_runs/
 docs/ui/shots/
 evidence/
 docs/_evidence/
+
+# 测试期 AI 存储隔离目录（conftest.py 顶层兜底用，见 2026-12-04 存档事故）
+.pytest_ai_storage/

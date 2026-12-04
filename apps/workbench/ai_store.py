@@ -21,6 +21,17 @@ OPERATION_SUMMARY_FIELDS = (
 )
 LIST_LIMIT_MAX = 100
 
+# 常驻保留上限（2026-12-04，REQS-0048 R1）：终态记录只留最近 N 条，审计只留最近 M 条。
+# 为什么必须有：现网存档一度 14,600 条 / 68 MB 全量驻留（最大单条 1.1 MB 的批量校验入参
+# + 同样体积的结果回执），启动就要吃 267 MB，且每写一条都要整份重写。终态记录是查账用
+# 的历史，不需要陪服务一直活着；活跃记录（非终态）永远全留，裁剪不会碰到在跑的任务。
+TERMINAL_KEEP = 500
+AUDIT_KEEP = 2000
+# 体积闸（字节）：现网真实数据里终态记录平均 4.7 KB，但批量校验单条可达 1.1 MB——
+# 光靠条数管不住体积（500 × 1 MB = 500 MB）。留 8 MB 预算，够放约 1,700 条普通记录，
+# 又能在遇到连续大任务时把内存压在两位数 MB 以内。
+TERMINAL_BYTES_BUDGET = 8 * 1024 * 1024
+
 
 class IdempotencyConflict(RuntimeError):
     """A client idempotency key was reused for a different request."""
@@ -41,12 +52,14 @@ class OperationStore:
         self._request_ids: dict[str, str] = {}
         self._audit: list[dict] = []
         self._artifacts: dict[str, dict] = {}
+        self._sizes: dict[str, int] = {}
         self._load()
 
     def _load(self) -> None:
         if self._storage_path is None or not self._storage_path.is_file():
             return
         changed = False
+        interrupted: set[str] = set()
         try:
             payload = json.loads(self._storage_path.read_text(encoding="utf-8"))
             if payload.get("version") != self.STORAGE_VERSION:
@@ -61,6 +74,7 @@ class OperationStore:
                     restored["error"] = "服务重启，未完成操作已中断"
                     restored["updated_at"] = now_iso()
                     restored["version"] = int(restored.get("version") or 0) + 1
+                    interrupted.add(operation_id)
                     changed = True
                 self._operations[operation_id] = restored
                 request_id = restored.get("client_request_id")
@@ -77,9 +91,87 @@ class OperationStore:
             self._audit = []
             self._artifacts = {}
             return
+        # 老存档可能已经涨到几十 MB：载入后立刻按保留上限裁一次并落盘，
+        # 下次启动就只读小文件。裁剪只动终态历史；本轮刚标记为中断的记录优先保留。
+        if self._prune_locked(protect=interrupted):
+            changed = True
         if changed:
             with self._lock:
                 self._persist_locked()
+
+    def _prune_locked(self, protect: set[str] | None = None) -> bool:
+        """按保留上限裁掉最旧的历史记录；有变化返回 True（调用方负责落盘）。
+
+        三道闸，任何一道都不许把活跃任务裁掉：
+
+        ① 条数：终态只留最近 ``TERMINAL_KEEP`` 条；
+        ② 体积：终态记录的总字节超过 ``TERMINAL_BYTES_BUDGET`` 就继续从最旧的裁——
+           条数管不住体积，500 条各 1 MB 的批量校验照样能把内存顶上去；
+        ③ 审计：只留最近 ``AUDIT_KEEP`` 条。
+
+        只裁终态（created / waiting 等非终态一律保留）。``protect`` 是本轮刚由
+        「未完成」改判为 ``interrupted`` 的操作 id：它们已经是终态，却正是重启后
+        最该看到的（哪些任务被中断了），必须优先留下。裁剪同时清掉指向被裁记录的
+        幂等索引，避免以幂等键换回一个已经不存在的操作。
+
+        排序用 updated_at 而非 created_at：刚被标记中断的记录 updated_at 是本轮，
+        自然排在前面，与 protect 的意图一致；历史记录两者基本相同。
+        """
+        before = len(self._operations), len(self._audit)
+        protect = protect or set()
+        terminal = [
+            item for item in self._operations.values()
+            if item.get("state") in TERMINAL_STATES
+        ]
+        # protect 里的先排最前；其余按最近活动时间倒序
+        terminal.sort(
+            key=lambda item: (
+                str(item.get("operation_id") or "") in protect,
+                self._recent_at(item),
+            ),
+            reverse=True,
+        )
+        keep: list[dict] = []
+        budget = TERMINAL_BYTES_BUDGET
+        for item in terminal:
+            if len(keep) >= TERMINAL_KEEP:
+                break
+            size = self._record_size(str(item.get("operation_id") or ""), item)
+            if keep and size > budget:
+                break  # 预算放不下这一条了，剩下的更旧，直接停
+            keep.append(item)
+            budget -= size
+        kept_ids = {item.get("operation_id") for item in keep}
+        dropped = {
+            item.get("operation_id") for item in terminal
+            if item.get("operation_id") not in kept_ids
+        }
+        for operation_id in dropped:
+            self._operations.pop(operation_id, None)
+            self._sizes.pop(operation_id, None)
+        if dropped:
+            stale = [
+                request_id for request_id, operation_id in self._request_ids.items()
+                if operation_id in dropped
+            ]
+            for request_id in stale:
+                self._request_ids.pop(request_id, None)
+        if len(self._audit) > AUDIT_KEEP:
+            self._audit = self._audit[-AUDIT_KEEP:]
+        return (len(self._operations), len(self._audit)) != before
+
+    def _record_size(self, operation_id: str, operation: dict) -> int:
+        """一条操作的 JSON 字节数（算体积预算用）。
+
+        缓存放在 ``self._sizes`` 而不是记录里：记录会原样落盘、也会深拷贝给调用方，
+        混进内部计数会污染存档结构。记录状态一变就由 set_state 清掉缓存。
+        """
+        cached = self._sizes.get(operation_id)
+        if isinstance(cached, int):
+            return cached
+        size = len(json.dumps(operation, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+        self._sizes[operation_id] = size
+        return size
 
     def _persist_locked(self) -> None:
         if self._storage_path is None:
@@ -127,6 +219,7 @@ class OperationStore:
             self._operations[operation_id] = operation
             if client_request_id:
                 self._request_ids[client_request_id] = operation_id
+            self._prune_locked()
             self._persist_locked()
             self._changed.notify_all()
             return copy.deepcopy(operation)
@@ -161,6 +254,8 @@ class OperationStore:
                 operation["error"] = str(error)
             operation["updated_at"] = now_iso()
             operation["version"] += 1
+            self._sizes.pop(operation_id, None)  # 记录变了，体积缓存作废
+            self._prune_locked()
             self._persist_locked()
             self._changed.notify_all()
             return copy.deepcopy(operation)
@@ -203,6 +298,7 @@ class OperationStore:
                 "at": now_iso(), "actor": actor, "action": action, "resource": resource,
                 "result": result, "operation_id": operation_id or None,
             })
+            self._prune_locked()
             self._persist_locked()
 
     def list_active(self) -> list[dict]:
@@ -275,6 +371,16 @@ class OperationStore:
             return OperationStore._parse_timestamp(operation.get("created_at"))
         except ValueError:
             return datetime.min.replace(tzinfo=timezone.utc)
+
+    @staticmethod
+    def _recent_at(operation: dict) -> datetime:
+        """裁剪用的最近活动时间：优先 updated_at，缺/坏了退回 created_at。"""
+        for field in ("updated_at", "created_at"):
+            try:
+                return OperationStore._parse_timestamp(operation.get(field))
+            except ValueError:
+                continue
+        return datetime.min.replace(tzinfo=timezone.utc)
 
     def audit_entries(self) -> list[dict]:
         with self._lock:

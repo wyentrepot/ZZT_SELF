@@ -37,6 +37,24 @@ from shared.infra import ensure_paths  # noqa: E402
 
 ensure_paths()
 
+# ---- 测试进程绝不写现网存档（2026-12-04 事故的根因修复）----
+# ``workbench.app`` 在导入瞬间就会 ``create_workbench_app()`` 建一个默认 app（见该模块
+# 末尾的模块级装配）。测试文件里 ``from workbench.app import create_workbench_app``
+# 发生在**收集阶段**——那时 pytest fixture 一个都还没跑，autouse 的环境变量隔离根本
+# 还没设上，于是收集阶段就按新的保留策略把现网 ``runtime/ai-control/operations.json``
+# 裁了一次。加多少 fixture 都拦不住这个时机问题。
+#
+# 唯一的兜底办法是在 conftest 顶层（早于任何测试模块导入）就把环境变量钉死。
+# 用固定目录而不是 tmp：收集阶段拿不到 tmp_path_factory，且这里只需保证"不是现网"。
+# 每次 pytest 进程开局清一次，避免跨次运行累积。
+_TEST_AI_STORAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".pytest_ai_storage")
+if not os.environ.get("WORKBENCH_AI_STORAGE_DIR"):
+    os.environ["WORKBENCH_AI_STORAGE_DIR"] = _TEST_AI_STORAGE
+    import shutil as _shutil
+
+    _shutil.rmtree(_TEST_AI_STORAGE, ignore_errors=True)
+    os.makedirs(_TEST_AI_STORAGE, exist_ok=True)
+
 
 @pytest.fixture(autouse=True, scope="session")
 def _dont_join_thread_pools_at_exit():
@@ -58,6 +76,25 @@ def _dont_join_thread_pools_at_exit():
         if not callbacks:
             continue
         callbacks[:] = [p for p in callbacks if getattr(p, "func", p) is not callback]
+
+
+@pytest.fixture(autouse=True)
+def _isolate_ai_storage_dir(monkeypatch, request):
+    """每个用例的 AI 存储目录再收一道：**绝不写现网存档**。
+
+    2026-12-04 事故：``test_ai_v2_jobs_list.py`` 里有用例自己设了
+    ``WORKBENCH_AI_STORAGE_DIR`` 之后又调 ``_app()``，而框架级隔离设在别处，
+    于是建 App 时按新的保留策略把现网的 ``runtime/ai-control/operations.json``
+    从 73 MB 裁成了 1.94 MB（曾从运行中的进程内存里救回两次）。
+
+    真正的根因在**收集阶段**（模块级 ``create_workbench_app()``），那一段已由本文件
+    顶层的环境变量兜底；这个 fixture 是第二道——把每个用例再隔到独立临时目录，
+    使"测试之间互相看见存档"也不可能发生。
+    """
+    monkeypatch.setenv(
+        "WORKBENCH_AI_STORAGE_DIR",
+        str(request.config._tmp_path_factory.mktemp("ai-control-isolated")),
+    )
 
 
 @pytest.fixture(autouse=True)

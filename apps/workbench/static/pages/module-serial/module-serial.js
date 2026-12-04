@@ -62,7 +62,23 @@
     }
   }
 
+  // 标签条签名：会话集合、标题、状态、当前选中项任意一项变了才重建。
+  // 每 500ms 全量重建一次标签条（外加逐个重挂点击事件）是白白浪费的布局开销，
+  // 版本稳定时这里直接返回。
+  let sessionTabsSignature = null;
+
   function renderSessionTabs() {
+    const signature = Array.from(sessionsById.values())
+      .map(function (session) {
+        return [
+          session.session_id, session.title || "", session.state || "",
+          session.session_id === activeSessionId ? "*" : "",
+        ].join("|");
+      })
+      .join("~");
+    if (signature === sessionTabsSignature) return;
+    sessionTabsSignature = signature;
+
     const host = $("ms-session-tabs");
     host.replaceChildren();
     sessionsById.forEach(function (session) {
@@ -80,30 +96,89 @@
     });
   }
 
+  // 把一行日志做成 DOM 节点（渲染与增量追加共用同一口径，避免两套写法漂移）
+  function buildRow(line) {
+    const row = document.createElement("div");
+    const direction = line.dir || "EVENT";
+    const cls = direction === "RX" ? "rx" : direction === "TX" ? "tx" : "ev";
+    const timestamp = document.createElement("span");
+    timestamp.className = "t";
+    timestamp.textContent = "[" + (line.ts || "") + "] ";
+    const body = document.createElement("span");
+    body.className = cls;
+    body.textContent = "[" + direction + "] " +
+      String(line.text || "").split(String.fromCharCode(13)).join("").split(String.fromCharCode(10)).join("");
+    row.append(timestamp, body);
+    return row;
+  }
+
+  function scrollLogToEnd(box) {
+    box.scrollTop = box.scrollHeight;
+  }
+
+  // 全量重建：只在「换会话 / 清屏 / 首屏」这类视图整体变了的场合调用。
+  // 每 500ms 轮询都走 appendLogRows，不碰这里——一轮 3000 行全量重建实测 55–72ms，
+  // 是最主要的卡顿来源（REQS-0048 R2）。
   function renderLog() {
     const session = currentSession();
     const box = $("ms-log-box");
     box.replaceChildren();
     if (!session) return;
     const view = viewState(session.session_id);
+    const fragment = document.createDocumentFragment();
     view.lines.forEach(function (line) {
-      const row = document.createElement("div");
-      const direction = line.dir || "EVENT";
-      const cls = direction === "RX" ? "rx" : direction === "TX" ? "tx" : "ev";
-      const timestamp = document.createElement("span");
-      timestamp.className = "t";
-      timestamp.textContent = "[" + (line.ts || "") + "] ";
-      const body = document.createElement("span");
-      body.className = cls;
-      body.textContent = "[" + direction + "] " +
-        String(line.text || "").split(String.fromCharCode(13)).join("").split(String.fromCharCode(10)).join("");
-      row.append(timestamp, body);
-      box.appendChild(row);
+      fragment.appendChild(buildRow(line));
     });
-    if (view.autoScroll) box.scrollTop = box.scrollHeight;
+    box.appendChild(fragment);
+    if (view.autoScroll) scrollLogToEnd(box);
   }
 
-  function renderActiveSession() {
+  // 增量追加：只把新到的行插到末尾，并从顶部摘掉超出上限的旧行。
+  // 关键点：autoScroll 时才滚到底；不自动滚动时保持用户当前的阅读位置，
+  // 且摘除旧行后要补回等价滚动量，否则内容会「往上跳」。
+  function appendLogRows(view, incoming) {
+    const session = currentSession();
+    const box = $("ms-log-box");
+    if (!session) return;
+    // 护栏：屏幕上的行数与视图持有的行数对不上（刚切过会话、被清过屏、DOM 被外部动过），
+    // 增量追加会把上一个会话的行留在屏上「串台」。这种时候一律退回全量重画。
+    // 宁可多画一帧，也不能让两个通道的日志混在一屏里。
+    if (box.childElementCount !== view.lines.length) {
+      pushLines(view, incoming);
+      renderLog();
+      return;
+    }
+    const before = view.autoScroll ? 0 : box.scrollHeight - box.scrollTop;
+    const fragment = document.createDocumentFragment();
+    incoming.forEach(function (line) {
+      fragment.appendChild(buildRow(line));
+    });
+    box.appendChild(fragment);
+    pushLines(view, incoming);
+    // 视图已按上限裁过，DOM 跟着从顶部摘到条数相等即可（一次算清，不逐条试）
+    let extra = box.childElementCount - view.lines.length;
+    while (extra > 0 && box.firstElementChild) {
+      box.removeChild(box.firstElementChild);
+      extra -= 1;
+    }
+    if (view.autoScroll) scrollLogToEnd(box);
+    else box.scrollTop = box.scrollHeight - before;
+  }
+
+  // 视图侧入库 + 环形裁剪（与 DOM 侧操作同源，保证两者行数始终一致）
+  function pushLines(view, incoming) {
+    view.lines.push.apply(view.lines, incoming);
+    const overflow = view.lines.length - MAX_LOG_ROWS;
+    if (overflow > 0) view.lines.splice(0, overflow);
+  }
+
+  // 刷新会话面板（标签、状态、按钮可用态、烧录进度）。
+  // 每 500ms 轮询都会调到这里，所以默认**不碰日志区**——日志由 appendLogRows 增量维护，
+  // 在这里顺手重画会让「增量」白做（实测：外面改完增量、这行 renderLog() 又把
+  // 3000 行重造一遍，长任务照旧）。只有切会话、清屏这类视图整体变化的场合才传
+  // repaintLog=true。
+  function renderActiveSession(options) {
+    const repaintLog = !!(options && options.repaintLog);
     const session = currentSession();
     const panel = $("ms-session-panel");
     const closeButton = $("ms-close-session");
@@ -169,7 +244,7 @@
     $("ms-session-message").textContent = identity.mapping_id
       ? "映射：" + identity.mapping_id + " · " + (identity.label || identity.device || "")
       : "未映射串口按实际设备名独占";
-    renderLog();
+    if (repaintLog) renderLog();
   }
 
   async function refreshPorts() {
@@ -241,7 +316,7 @@
       activeSessionId = session.session_id;
       viewState(session.session_id);
       lastSeqBySessionId.set(session.session_id, -1);
-      renderActiveSession();
+      renderActiveSession({ repaintLog: true });
       await refreshPorts();
       if (typeof cmpRefreshSessions === "function") cmpRefreshSessions();
       return session;
@@ -259,7 +334,8 @@
   async function switchSession(sessionId) {
     if (!sessionsById.has(sessionId)) return;
     activeSessionId = sessionId;
-    renderActiveSession();
+    // 换了通道，屏幕上的行属于上一个会话，必须整体重画
+    renderActiveSession({ repaintLog: true });
     await refreshPorts();
     await pollActiveLogs();
   }
@@ -350,8 +426,8 @@
     try {
       const data = await request(api("/module-serial/sessions/" + session.session_id + "/logs?after=" + after));
       const view = viewState(session.session_id);
-      (data.lines || []).forEach(function (line) {
-        view.lines.push(line);
+      const incoming = data.lines || [];
+      incoming.forEach(function (line) {
         // REQS-0031 P3：增量 RX/TX 行 → 外壳 Dock「日志流」
         if (line.dir === "RX" || line.dir === "TX") {
           pushDock({
@@ -362,9 +438,16 @@
           });
         }
       });
-      while (view.lines.length > MAX_LOG_ROWS) view.lines.shift();
       if (typeof data.last_seq === "number") lastSeqBySessionId.set(session.session_id, data.last_seq);
-      renderLog();
+      // 没有新行就什么都不碰：安静期（串口没输出）不再每 500ms 重建一次屏幕
+      if (!incoming.length) return;
+      // after<0 是首屏全量（换会话/重开），视图整体变了才走重建；其余一律增量追加
+      if (after < 0) {
+        view.lines = incoming.slice(-MAX_LOG_ROWS);
+        renderLog();
+      } else {
+        appendLogRows(view, incoming);
+      }
     } catch (error) {}
   }
 
