@@ -140,6 +140,28 @@ BENCH_CACHE_TTL_S: float = 30.0
 #: 重启后首查占位快照里的事实 ``detail``（前端不用解析它，只是排查时可读）。
 BENCH_FIRST_PROBE_DETAIL = "首次快照探测中（后台）"
 
+#: **运行内事实**：只有「这一轮跑过之后」才有结论的事实（块 provides 回写）。
+#:
+#: 为什么要把它们从预检里摘掉（2026-12-04 真机现象）
+#: --------------------------------------------------
+#: 用户打开用例页看到「台架未就绪」，可五个台架口全 usable、接口也 ready=true。
+#: 查下来是两件事叠加：
+#:
+#: 1. 快照把**全部 11 条事实**都串行探一遍，实测 27.8s，超过 20s 预算，
+#:    后 4 条被截成 unknown；而首屏拿到的是「仅口状态」占位快照（ready 恒 false），
+#:    页面要等 30s 轮询才补上真结论 → 用户看到的是红灯。
+#: 2. 这几条事实**本来就不可能探出结论**：它们描述「本轮档案写没写、本轮组网成没成、
+#:    STA 取没取到表地址」，独立探测永远只能回 unknown（声明里自己就写着
+#:    「预检/独立探测不探测，恒 unknown，绝不假 yes」）。拿它们拖慢闸门没有任何收益。
+#:
+#: 因此：**它们照常展示**（页面芯片里仍是「说不清」），但**不参与** ``ready`` 判定、
+#: 也不占探测预算——把预检收窄到「端口 + 真正能探的前置事实」，毫秒到秒级出真结论。
+BENCH_RUN_TIME_FACTS: frozenset[str] = frozenset({
+    "archive.written",
+    "nwk.joined",
+    "sta.addr_obtained",
+})
+
 #: 运行结果落盘目录名（``<storage_dir>/case_runs/<run_id>/result.json``）
 RUNS_DIRNAME = "case_runs"
 RESULT_FILENAME = "result.json"
@@ -1687,6 +1709,11 @@ class CasesService:
             for fact_id in (case.needs or []):
                 if fact_id not in required_facts:
                     required_facts.append(fact_id)
+        # 闸门再收窄（2026-12-04）：运行内事实（本轮档案/组网/绑表的结果）独立探测恒
+        # unknown，拿它们判「台架就绪」等于恒判未就绪（真机：首屏亮红灯、等 30s 轮询）。
+        # 它们照常探测与展示，只是不参与 ready/facts_ok。
+        gating_facts = [fact_id for fact_id in required_facts
+                        if fact_id not in BENCH_RUN_TIME_FACTS]
         facts, probe_skipped = self._bench_facts(
             bundle, required_ids=required_facts, base_url=base_url, base_source=base_source
         )
@@ -1709,9 +1736,12 @@ class CasesService:
             if fact.state != "yes"
         }
         unmet_required = {
-            fact_id: value for fact_id, value in unmet.items() if fact_id in set(required_facts)
+            fact_id: value for fact_id, value in unmet.items()
+            if fact_id in set(gating_facts)
         }
-        facts_ok = bool(required_facts) and not unmet_required
+        #: ``required_facts`` 对外仍是「全库 needs 并集」（页面据此标注哪些是信息性），
+        #: 但 ``facts_ok`` 只按 ``gating_facts``（去掉运行内事实）判——见 BENCH_RUN_TIME_FACTS。
+        facts_ok = bool(gating_facts) and not unmet_required
         supervisor = (snapshot or {}).get("supervisor")
         return BenchSnapshot(
             ready=bool(ports_ok and facts_ok),

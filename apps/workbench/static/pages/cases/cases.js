@@ -432,6 +432,19 @@
     S.benchReasons = reasons;
     S.benchRaw = raw;
     S.benchMode = (bench.ready === false || reasons.length) ? "blocked" : "ready";
+    // 首屏占位快照 ≠ 未就绪（2026-12-04 真机现象）：
+    // 后端为了不让页面干等，重启后首查立刻回一份「仅口状态」占位（stale=true、
+    // cache_age_s=null、facts 全标「检测中」），它 ready 恒 false —— 旧逻辑据此
+    // 直接点亮「台架未就绪」，用户以为台架坏了，实际后台正在探、真正结论还是好的。
+    // 占位没有结论，就该说「检测中」；只有真结论为 false 才说未就绪。
+    // 判据：stale + cache_age_s 为 null = 占位（过期回旧值时 cache_age_s 是数字，
+    // 那份旧值是探过的真结论，照实显示）。
+    if (S.benchMode === "blocked" && bench.stale === true &&
+        (bench.cache_age_s === null || bench.cache_age_s === undefined)) {
+      S.benchMode = "checking";
+      S.benchReasons = [];
+      S.benchRaw = raw.length ? raw : ["首查占位快照：后台正在探测事实，尚无结论"];
+    }
   }
 
   function loadAll() {

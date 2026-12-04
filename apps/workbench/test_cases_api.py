@@ -2386,3 +2386,91 @@ def test_cases_router_exposes_service_for_warmup(tmp_path, fake_root):
     rt = create_cases_router(storage_dir=tmp_path / "storage", data_dir=fake_root)
     service = getattr(rt, "cases_service", None)
     assert isinstance(service, CasesService)
+
+
+# --------------------------------------------------------------------------- #
+# 闸门收窄：运行内事实不参与「台架就绪」（2026-12-04 真机现象）
+# --------------------------------------------------------------------------- #
+#
+# 现象：用户打开 #cases 看到「台架未就绪」，可五个台架口全 usable、接口 ready=true。
+# 根因两处：① 快照把 11 条事实全串行探一遍（实测 27.8s > 20s 预算），后 4 条被截成
+# unknown；② 其中 3 条是**运行内事实**（本轮档案/组网/绑表的结果），独立探测恒
+# unknown，参与闸门等于恒判未就绪。修法：它们照常展示，但不参与 ready/facts_ok。
+
+
+def test_runtime_facts_do_not_gate_bench_ready(tmp_path, monkeypatch) -> None:
+    """运行内事实恒 unknown 时，台架仍应判就绪（不能因为「本轮还没跑」就亮红灯）。"""
+
+    _reset_calls()
+    _ensure_registered()
+    root = tmp_path / "data"
+    for sub in ("blocks", "facts", "cases", "case_suites"):
+        (root / sub).mkdir(parents=True)
+    # 一条只探「能探出结论的」事实的用例；再挂一条运行内事实进 needs
+    _write_json(root / "facts" / "case_ok.json", {
+        "id": "case.ok", "title": "可探事实", "probe": "case.ok",
+        "params_schema": {"type": "object", "additionalProperties": True},
+    })
+    _write_json(root / "facts" / "case_archive_written.json", {
+        "id": "archive.written",
+        "title": "本轮已写入档案（运行内事实）",
+        "probe": "archive.written",
+        "params_schema": {"type": "object", "additionalProperties": True},
+    })
+    _write_json(root / "cases" / "case_probe.json", {
+        "id": "case_probe", "title": "假用例·需要运行内事实",
+        "steps": [{"no": 1, "do": "跑", "expect": "通过"}],
+        "needs": ["case.ok", "archive.written"],
+        "blocks": ["fake.ok"], "asserts": [], "tags": ["fake"],
+    })
+    if not has_fact("case.ok"):
+        register_fact("case.ok", _probe("yes"))
+    # archive.written 的探测体由 domain 注册带进来（恒 unknown）；这里确保它是 unknown
+    if not has_fact("archive.written"):
+        register_fact("archive.written", _probe("unknown"))
+
+    service = CasesService(
+        tmp_path / "storage", data_dir=root, register_domain=False,
+        bridge_snapshot_provider=_bridge_snapshot,
+    )
+    bench = service.bench()
+
+    states = {fact.fact_id: fact.state for fact in bench.facts}
+    assert states["archive.written"] == "unknown", "运行内事实独立探测应恒 unknown"
+    assert "archive.written" not in bench.unmet_required, (
+        "运行内事实不得进闸门：本轮没跑过它本来就该 unknown，不能据此判未就绪"
+    )
+    assert bench.ready is True, "可探事实全 yes + 端口全可用 → 台架就绪"
+
+
+def test_runtime_facts_still_listed_for_display(tmp_path) -> None:
+    """不参与闸门 ≠ 不展示：required_facts 仍含它，页面才能标「信息性」而不是丢掉。"""
+
+    _reset_calls()
+    _ensure_registered()
+    root = tmp_path / "data"
+    for sub in ("blocks", "facts", "cases", "case_suites"):
+        (root / sub).mkdir(parents=True)
+    _write_json(root / "facts" / "case_ok2.json", {
+        "id": "case.ok2", "title": "可探事实", "probe": "case.ok2",
+        "params_schema": {"type": "object", "additionalProperties": True},
+    })
+    _write_json(root / "cases" / "case_probe2.json", {
+        "id": "case_probe2", "title": "假用例",
+        "steps": [{"no": 1, "do": "跑", "expect": "通过"}],
+        "needs": ["case.ok2", "nwk.joined"],
+        "blocks": ["fake.ok"], "asserts": [], "tags": ["fake"],
+    })
+    if not has_fact("case.ok2"):
+        register_fact("case.ok2", _probe("yes"))
+    if not has_fact("nwk.joined"):
+        register_fact("nwk.joined", _probe("unknown"))
+
+    service = CasesService(
+        tmp_path / "storage", data_dir=root, register_domain=False,
+        bridge_snapshot_provider=_bridge_snapshot,
+    )
+    bench = service.bench()
+    assert "nwk.joined" in bench.required_facts, "对外仍列全量 needs 并集（页面据此标注）"
+    assert "nwk.joined" not in bench.unmet_required
+    assert bench.ready is True
