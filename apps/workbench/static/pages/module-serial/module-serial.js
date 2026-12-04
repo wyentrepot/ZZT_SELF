@@ -41,6 +41,10 @@
     if (!viewStateBySessionId.has(sessionId)) {
       viewStateBySessionId.set(sessionId, {
         lines: [], firmwarePath: "", slot: "0", noReboot: false, autoScroll: true,
+        // 用户往上翻历史期间置 true：此时**不许**自动滚到底，否则每来一行新日志
+        // 就把人从正在看的位置拽回底部，等于没法读历史（2026-12-04 用户报的就是这个）。
+        // 翻回底部附近会自动解除，恢复跟随最新。
+        browsing: false,
       });
     }
     return viewStateBySessionId.get(sessionId);
@@ -148,7 +152,9 @@
       renderLog();
       return;
     }
-    const before = view.autoScroll ? 0 : box.scrollHeight - box.scrollTop;
+    // 是否跟随最新：勾了自动滚动、且用户没有在翻历史
+    const follow = view.autoScroll && !view.browsing;
+    const distanceFromBottom = box.scrollHeight - box.scrollTop;
     const fragment = document.createDocumentFragment();
     incoming.forEach(function (line) {
       fragment.appendChild(buildRow(line));
@@ -161,8 +167,29 @@
       box.removeChild(box.firstElementChild);
       extra -= 1;
     }
-    if (view.autoScroll) scrollLogToEnd(box);
-    else box.scrollTop = box.scrollHeight - before;
+    if (follow) {
+      scrollLogToEnd(box);
+    } else {
+      // 锚定用户正在看的那一行：追加与裁行都让 scrollHeight 变了，
+      // 只补回"距底距离"能保证屏幕内容不跳。
+      box.scrollTop = box.scrollHeight - distanceFromBottom;
+    }
+  }
+
+  // 滚动位置决定「是否在翻历史」：离底部超过一屏就暂停自动跟随，
+  // 滚回底部附近自动恢复。用户手动勾/取消自动滚动视为明确意图，直接改开关。
+  const BROWSE_THRESHOLD_PX = 40;
+
+  function bindLogScroll() {
+    const box = $("ms-log-box");
+    if (!box) return;
+    box.addEventListener("scroll", function () {
+      const session = currentSession();
+      if (!session) return;
+      const view = viewState(session.session_id);
+      const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight <= BROWSE_THRESHOLD_PX;
+      view.browsing = !atBottom;
+    }, { passive: true });
   }
 
   // 视图侧入库 + 环形裁剪（与 DOM 侧操作同源，保证两者行数始终一致）
@@ -419,9 +446,24 @@
     } catch (error) { /* 非嵌套环境静默 */ }
   }
 
+  // 重入保护：轮询定时器与切会话都会调这里，两个并发请求会拿到同一个 after、
+  // 各自把同一批行追加一遍 → 屏上出现相隔一两行的完全重复（2026-12-04 实测 180 条）。
+  // 用「每个会话一个 in-flight 标记」串行化，晚到的调用直接跳过（下一轮自会补上）。
+  const pollingInFlight = new Set();
+
   async function pollActiveLogs() {
     const session = currentSession();
     if (!session) return;
+    if (pollingInFlight.has(session.session_id)) return;
+    pollingInFlight.add(session.session_id);
+    try {
+      await pollActiveLogsOnce(session);
+    } finally {
+      pollingInFlight.delete(session.session_id);
+    }
+  }
+
+  async function pollActiveLogsOnce(session) {
     const after = lastSeqBySessionId.get(session.session_id);
     try {
       const data = await request(api("/module-serial/sessions/" + session.session_id + "/logs?after=" + after));
@@ -564,13 +606,25 @@
         sendText($("ms-send-text").value, $("ms-send-append-nl").checked);
       }
     });
+    // 发送框默认收起：它固定占 213 px，把日志区压到 300 px（720p 下 180 px），
+    // 等于逼用户在一百多屏里翻。读日志是主用途，发送是偶发用途，所以默认收起、
+    // 用按钮唤出；用户的显式选择记在 localStorage，下次沿用。
+    const SENDER_KEY = "ms-sender-expanded";
+    const applySenderExpanded = function (expanded) {
+      $("ms-sender").hidden = !expanded;
+      $("ms-sender-showbar").hidden = expanded;
+    };
+    let senderExpanded = false;
+    try { senderExpanded = localStorage.getItem(SENDER_KEY) === "1"; } catch (error) { /* 隐私模式静默 */ }
+    applySenderExpanded(senderExpanded);
+
     $("ms-sender-hide").addEventListener("click", function () {
-      $("ms-sender").hidden = true;
-      $("ms-sender-showbar").hidden = false;
+      applySenderExpanded(false);
+      try { localStorage.setItem(SENDER_KEY, "0"); } catch (error) {}
     });
     $("ms-sender-show").addEventListener("click", function () {
-      $("ms-sender").hidden = false;
-      $("ms-sender-showbar").hidden = true;
+      applySenderExpanded(true);
+      try { localStorage.setItem(SENDER_KEY, "1"); } catch (error) {}
     });
   }
 
@@ -1022,6 +1076,7 @@
   }
   function boot() {
     bind();
+    bindLogScroll();
     cmpBind();
     refreshPorts().then(ensureDefaultSession);
     setRefreshSpeed(DEFAULT_REFRESH_SPEED);
