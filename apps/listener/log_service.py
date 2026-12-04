@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Protocol
 
+from listener import log_import
 from listener import network_assessment
 from parser_lib.adapters.adapter_dualmac.adapter import (
     decode_frame as decode_dual_mac_frame,
@@ -141,6 +142,22 @@ def extract_log_record(line: bytes) -> Optional[LogRecord]:
     return classify_log_line(line)[1]
 
 
+def _import_external_line(line: bytes, line_no: int) -> Optional[LogRecord]:
+    """把外部工具导出的一行转成可索引帧记录；不是已知外部格式返回 None。
+
+    与原生分类器分开：原生路径的行为一个字节都不改（既有测试固定了「未知行头
+    归 IGNORED_LINE」），外部格式只在原生认不出来时兜底（需求 0047）。
+    """
+    text = line.decode("utf-8-sig", errors="ignore").rstrip("\r\n")
+    if not text.strip():
+        return None
+    try:
+        imported = log_import.recognize_line(text, line_no)
+    except log_import.FormatRecognitionError:
+        return None
+    return LogRecord(imported.sequence, imported.log_time, imported.frame_hex)
+
+
 def python_frame_fields(raw_hex: str) -> dict:
     """纯 Python（不依赖 DLL）从 7E 帧提取追踪所需的最小摘要字段。
 
@@ -234,6 +251,7 @@ class LogFileService:
             "error_count": 0,
             "text_count": 0,
             "untimed_count": 0,
+            "unrecognized_count": 0,
             "message": "请选择日志文件",
         }
 
@@ -437,6 +455,7 @@ class LogFileService:
             error_count=0,
             text_count=0,
             untimed_count=0,
+            unrecognized_count=0,
             message="索引已清空（串口模式）",
         )
 
@@ -492,6 +511,7 @@ class LogFileService:
             error_count=0,
             text_count=0,
             untimed_count=0,
+            unrecognized_count=0,
             message="正在逐行建立索引",
         )
 
@@ -500,6 +520,7 @@ class LogFileService:
         error_count = 0
         text_count = 0
         untimed_count = 0
+        unrecognized_count = 0
         bytes_read = 0
         minute_day_offset = 0
         minute_prev_abs_ms = None
@@ -526,6 +547,16 @@ class LogFileService:
                 line_count += 1
                 bytes_read += len(line)
                 kind, record = classify_log_line(line)
+                if kind == IGNORED_LINE:
+                    # 工作台原生两种行头都不匹配时，再试外部工具格式（需求 0047）。
+                    # 厂家 ProtocolLisnter 导出件就是这一类：换一种行头 + 连续 hex，
+                    # 原生分类器识别不了，直读会得到 0 帧。
+                    imported = _import_external_line(line, line_count)
+                    if imported is None:
+                        unrecognized_count += 1
+                        continue
+                    record = imported
+                    kind = FRAME_RECORD
                 if kind == TEXT_RECORD:
                     # 非帧文本记录（模块/设备文本日志）：不入 frames，仅计数上报
                     text_count += 1
@@ -606,6 +637,7 @@ class LogFileService:
                         error_count=error_count,
                         text_count=text_count,
                         untimed_count=untimed_count,
+                        unrecognized_count=unrecognized_count,
                     )
 
             connection.commit()
@@ -619,11 +651,15 @@ class LogFileService:
             error_count=error_count,
             text_count=text_count,
             untimed_count=untimed_count,
-            message=self._index_message(frame_count, text_count, untimed_count),
+            unrecognized_count=unrecognized_count,
+            message=self._index_message(
+                frame_count, text_count, untimed_count, unrecognized_count
+            ),
         )
 
     @staticmethod
-    def _index_message(frame_count: int, text_count: int, untimed_count: int) -> str:
+    def _index_message(frame_count: int, text_count: int, untimed_count: int,
+                       unrecognized_count: int = 0) -> str:
         """索引完成文案：把被跳过的两类行显式透出，避免"共 0 帧"看不出原因。
 
         两种文件要分开说，否则会误导：
@@ -642,6 +678,13 @@ class LogFileService:
             )
         elif text_count:
             message += f"；另有 {text_count} 条非帧文本记录未入索引"
+        if unrecognized_count:
+            # 与"有头无帧"分开报：这类是行头本身不认识，多半是又一种未支持的
+            # 外部导出格式。写清条数并指向探测入口，不要笼统说"文件不含帧"。
+            message += (
+                f"；{unrecognized_count} 行行头无法识别（既非工作台两种原生头，"
+                "也非已支持的外部工具格式）"
+            )
         return message
 
     # -- 通信流追踪物化列（需求 0009）---------------------------------------

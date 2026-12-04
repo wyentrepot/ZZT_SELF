@@ -296,6 +296,20 @@ def create_app(service: ParserService, log_service=None, serial_service=None) ->
             raise HTTPException(status_code=503, detail="日志服务未启用")
         return log_service.status()
 
+    @app.get("/api/logs/detect")
+    def log_detect(path: str = Query(..., max_length=1024)):
+        """只读探测一份日志的格式，不建索引（需求 0047）。
+
+        回答"这份文件能不能直接吃"：识别几种行头各占多少、第一处失败在哪一行、
+        为什么失败。不建索引、不改文件。
+        """
+        from listener import log_import
+
+        source = Path(path).expanduser()
+        if not source.is_file():
+            raise HTTPException(status_code=404, detail=f"日志文件不存在：{source}")
+        return log_import.detect_format(source)
+
     @app.get("/api/fs/roots")
     def fs_roots():
         drives = _windows_drives()
