@@ -39,6 +39,12 @@ KEEPALIVE_PORTS: tuple[str, ...] = ("simeter", "simcon")
 #: 启动后等多久再去开（避开启动瞬间的端口探测/预热争抢）。
 STARTUP_DELAY_S = 3.0
 
+#: 之后多久检查一次「口还在不在」（秒）。用例跑完会关口，需要及时发现并补开。
+#:
+#: 取 15 秒：用例一轮典型 10~60 秒，关口的窗口期间补开一次就够；再密只是空转
+#: （每次检查是两次进程内状态读，几乎零成本，但没必要）。
+WATCH_INTERVAL_S = 15.0
+
 #: 打开失败后不重试（避免反复抢口）；只记录原因供页面展示。
 _NO_RETRY = True
 
@@ -89,6 +95,8 @@ class BenchKeepalive:
         self.user_closed: set[str] = set()
         self.started_at = ""
         self.finished_at = ""
+        #: 发现口被关掉并补开的轮次数（观察用；0 = 从未需要补开）
+        self.reopened_rounds = 0
         self._lock = threading.Lock()
 
     # ---- 对外只读视图（页面/诊断用）------------------------------------ #
@@ -99,6 +107,7 @@ class BenchKeepalive:
                 "user_closed": sorted(self.user_closed),
                 "started_at": self.started_at,
                 "finished_at": self.finished_at,
+                "reopened_rounds": self.reopened_rounds,
             }
 
     def mark_user_closed(self, port_id: str) -> None:
@@ -114,14 +123,23 @@ class BenchKeepalive:
         with self._lock:
             self.user_closed.discard(port_id)
 
-    # ---- 启动时打开 ---------------------------------------------------- #
+    # ---- 持续保活 ------------------------------------------------------- #
     def start(self, ports: tuple[str, ...] = KEEPALIVE_PORTS,
-              delay_s: float = STARTUP_DELAY_S) -> None:
-        def _run() -> None:
-            if delay_s:
-                time.sleep(delay_s)
-            self.started_at = time.strftime("%Y-%m-%dT%H:%M:%S")
-            for port_id in ports:
+              delay_s: float = STARTUP_DELAY_S,
+              interval_s: float = WATCH_INTERVAL_S) -> None:
+        """启动后打开一次，之后**持续盯着**：发现口被关掉就补开。
+
+        为什么不再只开一次（2026-12-04，用户口径：「之后常驻，只需要保持模拟电表
+        与集中器常驻即可」）——
+        用例跑完会把口关掉（verify 自建临时串口用后即关），原先只在启动后 3 秒
+        试一次，之后再不检查。实测启动记录写着两个口都 opened=true，实际查询
+        ``/api/simcon/status`` 是 ``open=false``，记录与会话长期不一致；
+        表现为「常驻没生效」，Next 次跑用例又从头折腾。
+
+        边界不变：``user_closed`` 里的口（用户主动关掉转作他用）**绝不自动重开**。
+        """
+        def _open_round(ports_now: tuple[str, ...], label: str) -> None:
+            for port_id in ports_now:
                 with self._lock:
                     if port_id in self.user_closed:
                         continue
@@ -129,12 +147,70 @@ class BenchKeepalive:
                 with self._lock:
                     self.results[port_id] = res
                 if res["opened"]:
-                    _log("台架设备口常驻已打开：%s（%s）" % (port_id, res["reason"] or "ok"))
+                    _log("台架设备口常驻已打开：%s（%s）%s"
+                         % (port_id, res["reason"] or "ok", label))
                 else:
                     _log("台架设备口常驻未打开：%s（%s）" % (port_id, res["reason"]))
+
+        def _run() -> None:
+            if delay_s:
+                time.sleep(delay_s)
+            self.started_at = time.strftime("%Y-%m-%dT%H:%M:%S")
+            _open_round(ports, "")
             self.finished_at = time.strftime("%Y-%m-%dT%H:%M:%S")
+            if not interval_s or interval_s <= 0:
+                return
+            # 之后只补「该开却关着」的口，不重复打扰已经开着的
+            while True:
+                time.sleep(interval_s)
+                try:
+                    missing = tuple(p for p in ports if not self._is_open(p))
+                    if missing:
+                        self.reopened_rounds += 1
+                        _open_round(missing, "（补开）")
+                except Exception as exc:  # noqa: BLE001 - 保活失败不抬服务
+                    _log("台架设备口保活检查失败：%s" % exc)
 
         threading.Thread(target=_run, name="bench-keepalive", daemon=True).start()
+
+    def _is_open(self, port_id: str) -> bool:
+        """该口当前是否**真活着**（读活状态 + 句柄体检，不信缓存）。
+
+        只查「开没开」不够（2026-12-04 实测）：桥重建 PTY 后，工作台手里的句柄
+        仍指向旧 pts，``open`` 一直是 true，但一帧也收发不了——状态看起来正常，
+        用例一跑就报「通道假死」。所以这里同时做句柄体检，假死一律当没开处理，
+        交给补开逻辑重建。
+        """
+        with self._lock:
+            if port_id in self.user_closed:
+                return True  # 用户关的，视为「不需要开」，不再补
+        try:
+            if port_id == "simeter":
+                status = getattr(self.app.state, "simeter_status", None)
+                if callable(status):
+                    return bool(((status() or {}).get("serial") or {}).get("open"))
+                return False
+            if port_id == "simcon":
+                current = getattr(self.app.state, "simcon_current_port", None)
+                if not callable(current) or not current():
+                    return False
+                # 句柄体检：stale 说明通道已假死，必须重建
+                status = getattr(self.app.state, "simcon_status", None)
+                if callable(status):
+                    try:
+                        st = status() or {}
+                    except Exception:  # noqa: BLE001
+                        return True  # 状态读不到就别急着重建，下一轮再看
+                    handle = st.get("handle") if isinstance(st.get("handle"), dict) else {}
+                    if str(handle.get("state") or "") == "stale":
+                        _log("台架设备口 %s 通道假死，将重建：%s"
+                             % (port_id, handle.get("detail") or ""))
+                        return False
+                return True
+        except Exception:  # noqa: BLE001 - 查不到就当没开，下一轮再试
+            return False
+        return True
+
 
 
 def _log(msg: str) -> None:

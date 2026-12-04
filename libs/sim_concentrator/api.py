@@ -409,6 +409,23 @@ def create_simcon_app(prefix: str = "/api/simcon", resource_registry: SerialReso
     app.state.simcon_current_port = simcon_current_port
     app.state.simcon_catalog = catalog
 
+    def simcon_handle_status() -> dict[str, Any]:
+        """当前通道的句柄体检（进程内注入用，等价于 ``GET /status`` 的 handle 字段）。
+
+        2026-12-04：工作台的设备口常驻要判断「口还活着吗」，不能只看 ``open``——
+        桥重建 PTY 后句柄可能仍指着旧 pts，``open`` 一直是 true 却收发不了。
+        工作台与 simcon 是同一进程，这里直接读，不经 HTTP 回调。
+        """
+        io = _io()
+        if io is None:
+            return {"state": "closed", "detail": "串口未打开"}
+        if not hasattr(io, "handle_state"):
+            return {"state": "ok" if io.is_open() else "closed", "detail": ""}
+        return io.handle_state()
+
+    app.state.simcon_handle_status = simcon_handle_status
+    app.state.simcon_status = simcon_handle_status
+
     # -- 任务/单步执行核心：HTTP 路由与 AI 控制面（进程内注入）共用 -------------
     def _run_verify_task(task_payload: dict) -> dict:
         """执行一个验证任务；会话帧日志随任务写入并登记（临时串口用后保留日志）。"""

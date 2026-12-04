@@ -1,7 +1,7 @@
 {
   "id": "bench_ready",
   "title": "台架就绪自检",
-  "description": "台架就绪自检用例：确认模拟集中器在位、模拟电表服务在位且表口已打开",
+  "description": "台架就绪自检用例：模拟集中器与模拟电表**各自独立判定、互不阻塞**。2026-12-04 修正：原为 on_fail=stop 且集中器在前，集中器通道假死时表口那步整步跳过、表口从未被打开，表现为「STA 上电扫表无人应答地空等组网」；现两路都判，哪一路不通报哪一路，不再互相挡。",
   "kind": "setup",
   "category": {
     "usage": "common",
@@ -30,7 +30,7 @@
       "id": "s1",
       "block": "fix.simcon_session",
       "params": {},
-      "on_fail": "stop",
+      "on_fail": "continue",
       "expect": [
         {
           "op": "complete"
@@ -46,7 +46,7 @@
       "id": "s2",
       "block": "fix.simeter_session",
       "params": {},
-      "on_fail": "stop",
+      "on_fail": "continue",
       "expect": [
         {
           "op": "complete"

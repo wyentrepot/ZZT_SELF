@@ -557,6 +557,10 @@ def create_workbench_app(
     app.state.simcon_open_io = _simcon_open
     app.state.simcon_close_io = _simcon_close
     app.state.simcon_current_port = _simcon_current_port
+    # 句柄体检（2026-12-04）：常驻要判「通道还活着吗」，不能只看 open——
+    # 桥重建 PTY 后句柄可能仍指旧 pts，open 恒 true 但收发不了。
+    app.state.simcon_status = getattr(
+        getattr(_simcon_sub, "state", None), "simcon_handle_status", None)
     _simcon_adapter = None
     if _simcon_open is not None and _simcon_close is not None:
         try:

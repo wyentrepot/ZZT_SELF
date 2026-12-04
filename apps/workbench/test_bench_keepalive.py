@@ -155,3 +155,58 @@ def test_api_unknown_port_404(app):
     app.include_router(mod.create_bench_keepalive_router(lambda: ka))
     c = TestClient(app)
     assert c.post("/api/bench-keepalive/nope/close").status_code == 404
+
+
+# --------------------------------------------------------------------------- #
+# 持续保活（2026-12-04）：口被关掉要补开，用户关掉的不补
+# --------------------------------------------------------------------------- #
+
+
+def _wait(pred, timeout=2.0):
+    import time
+    end = time.time() + timeout
+    while time.time() < end:
+        if pred():
+            return True
+        time.sleep(0.02)
+    return pred()
+
+
+def test_reopens_port_after_it_gets_closed():
+    """用例跑完会把口关掉——常驻必须发现并补开，而不是只开启动那一次。
+
+    这是 2026-12-04 的真实缺口：启动记录写 opened=true，实际
+    ``/api/simcon/status`` 是 open=false，之后再也不补，下次跑用例又从头折腾。
+    """
+    a = FastAPI()
+    a.state = FakeState()
+    ka = mod.BenchKeepalive(a)
+    ka.start(ports=mod.KEEPALIVE_PORTS, delay_s=0, interval_s=0.05)
+    assert _wait(lambda: a.state._simeter_open and a.state._simcon_port)
+
+    # 模拟用例跑完把手机关掉了
+    a.state.simeter_close()
+    a.state.simcon_close_io()
+    assert a.state._simeter_open is False and a.state._simcon_port == ""
+
+    # 常驻应当自己补开回来
+    assert _wait(lambda: a.state._simeter_open and bool(a.state._simcon_port),
+                 timeout=3.0), "口被关掉后没有被补开"
+    assert ka.reopened_rounds >= 1
+    assert ka.snapshot()["reopened_rounds"] >= 1
+
+
+def test_does_not_reopen_port_user_closed():
+    """用户主动关掉的口，保活循环绝不能抢回来（尊重人的决定）。"""
+    a = FastAPI()
+    a.state = FakeState()
+    ka = mod.BenchKeepalive(a)
+    ka.start(ports=mod.KEEPALIVE_PORTS, delay_s=0, interval_s=0.05)
+    assert _wait(lambda: a.state._simeter_open)
+
+    ka.mark_user_closed("simeter")
+    a.state.simeter_close()
+    import time
+    time.sleep(0.4)   # 留几个保活周期
+    assert a.state._simeter_open is False, "用户关掉的口被自动重开了"
+    assert "simeter" in ka.snapshot()["user_closed"]
