@@ -348,8 +348,12 @@ class PortSession:
                     self.last_rx_at = time.monotonic()
                     try:
                         os.write(master, data)
-                    except OSError:
+                    except OSError as exc:
+                        # 写 PTY 失败是「通道死了」的信号，但原来只记 dropped 就
+                        # break，state 仍留 streaming，上层只能看到 EIO。这里把
+                        # 原因写进 last_error，主循环的 _relay_dead 会据此拆口重建。
                         self.dropped_bytes += len(data)
+                        self.last_error = "写 PTY 失败（%s）：%s" % (type(exc).__name__, exc)
                         break
             if master in readable:
                 try:
@@ -482,6 +486,34 @@ class Supervisor:
             return False
         return (time.monotonic() - sess.last_rx_at) > RX_STALL_SECONDS
 
+    @staticmethod
+    def _relay_dead(sess) -> bool:
+        """转发线程已退出但会话仍标 streaming → 通道已死（2026-12-04）。
+
+        为什么必须单独判（实测：simcon 反复 open/close 后报
+        ``write failed: [Errno 5] Input/output error``）——
+        relay 里任何一次 ``os.write(master, …)`` 失败都会 ``break`` 退出整个线程
+        并置 stop，**而 sess.state 仍停在 streaming**。之后：
+        - 桥自检看不到问题（state=streaming、last_error 空）；
+        - 上层写进来的数据没人往 PTY 转发，应用侧表现为 EIO / 写不进去；
+        - 只有 disable→enable 换一对 PTY 才恢复（正是他用的手法）。
+
+        ``_rx_stalled`` 判的是「没有数据进来」，而这里判的是「转发线程本身没了」：
+        Windows 侧没数据时 rx_stalled 也会命中，但从没起过 relay（或已退出）时
+        必须靠这一条。两条互补，缺一条就有一类假活漏网。
+        """
+        if sess.state != "streaming":
+            return False
+        relay = None
+        for th in getattr(sess, "threads", []) or []:
+            if str(getattr(th, "name", "")).startswith("relay-"):
+                relay = th
+                break
+        # 没有 relay 线程记录：不能凭空判死（老代码/未起线程的会话放过）
+        if relay is None:
+            return False
+        return not relay.is_alive()
+
     # ---- reconcile ----
     def reconcile(self) -> None:
         cfg = self.load_config()
@@ -523,6 +555,11 @@ class Supervisor:
                 # 上层（含人）会把无数据误判成协议/接线/固件问题。
                 if self._rx_stalled(sess):
                     self._teardown(pid, "idle", "", reason="RX_STALLED")
+                    continue
+                # 转发线程已死（2026-12-04 实测：写失败即 break 退出，state 仍
+                # streaming，上层写进来报 EIO）。必须拆了重建，否则这个口永远假活。
+                if self._relay_dead(sess):
+                    self._teardown(pid, "idle", "", reason="RELAY_DEAD")
                     continue
                 # 没换口也要把新 spec 带过去（2026-12-02）：原来只在 _open 时赋值，
                 # streaming 的口拿不到新配置，只改波特率时会话里还是旧值。

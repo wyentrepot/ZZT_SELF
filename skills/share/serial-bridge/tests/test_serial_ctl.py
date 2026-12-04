@@ -396,3 +396,67 @@ def test_status_reports_rx_silence(env):
     port = data["ports"]["cco-main"]
     assert port["rx_silent_s"] is not None and port["rx_silent_s"] >= 0
     assert port["rx_stalled"] is False
+
+
+def test_dead_relay_thread_is_rebuilt(env):
+    """转发线程已死、state 还报 streaming → 桥必须拆了重建（2026-12-04）。
+
+    现场：simcon（COM4/9600E）反复 open/close 后，上层写进来报
+    `write failed: [Errno 5] Input/output error`，而桥自检仍显示
+    state=streaming、last_error 为空；只有 disable→enable 换一对 PTY 才恢复。
+
+    根因：relay 里一次 os.write 失败就 break 退出整个线程并置 stop，
+    **sess.state 仍是 streaming**，而全代码没有任何地方检查 relay 是否还活着。
+    于是数据没人往 PTY 转发，上层看到的就是 EIO。
+    """
+    sup, agent, _cfg, _link_dir, _status = env
+    sup.reconcile()
+    sess = sup.sessions["cco-main"]
+    assert sess.state == "streaming"
+    first_handle = sess.handle
+
+    # 模拟 relay 线程已退出（真实场景：写 PTY 失败后 break）
+    class DeadThread:
+        name = "relay-cco-main"
+
+        def is_alive(self):
+            return False
+
+        def join(self, timeout=None):
+            return None
+
+    sess.threads = [DeadThread()]
+    assert sup._relay_dead(sess) is True
+
+    sup.reconcile()
+    assert first_handle in agent.closed, "死掉的会话必须拆，旧 handle 要关"
+    assert sup.sessions["cco-main"].state == "streaming"
+    assert sup.sessions["cco-main"].handle not in (first_handle, "")
+
+
+def test_live_relay_thread_not_rebuilt(env):
+    """relay 还活着就不能拆，否则会把正常口反复重建。"""
+    sup, _agent, _cfg, _link_dir, _status = env
+    sup.reconcile()
+    sess = sup.sessions["cco-main"]
+    assert sup._relay_dead(sess) is False
+
+
+def test_relay_dead_needs_streaming_state(env):
+    """非 streaming 的会话不参与这条判定（交给原有状态机处理）。"""
+    sup, _agent, _cfg, _link_dir, _status = env
+    sup.reconcile()
+    sess = sup.sessions["cco-main"]
+    sess.state = "opening"
+
+    class DeadThread:
+        name = "relay-cco-main"
+
+        def is_alive(self):
+            return False
+
+        def join(self, timeout=None):
+            return None
+
+    sess.threads = [DeadThread()]
+    assert sup._relay_dead(sess) is False
