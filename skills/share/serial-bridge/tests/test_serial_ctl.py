@@ -460,3 +460,23 @@ def test_relay_dead_needs_streaming_state(env):
 
     sess.threads = [DeadThread()]
     assert sup._relay_dead(sess) is False
+
+
+def test_reopen_resets_stop_event(env):
+    """复用同一个会话对象重开时，必须清掉上一轮的 stop（2026-12-04）。
+
+    踩到的现场：端口重建用的是同一个 PortSession，上一轮 relay 退出时置了
+    stop；不清就重开，新 relay 一进循环就看见 stop 已置、立刻退出，
+    _relay_dead 随即判死 → 每秒拆建一次，pts 号反复变、rx 反复归零。
+    """
+    sup, _agent, _cfg, _link_dir, _status = env
+    sup.reconcile()
+    sess = sup.sessions["cco-main"]
+    assert sess.stop.is_set() is False
+
+    # 模拟上一轮退出：stop 被置位，但对象被留着复用
+    sess.stop.set()
+    sup._open("cco-main", sess.spec)
+
+    assert sess.stop.is_set() is False, "重开必须重置 stop，否则新 relay 一起就死"
+    assert sess.state == "streaming"

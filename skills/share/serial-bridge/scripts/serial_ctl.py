@@ -62,9 +62,18 @@ BACKOFF = {
 NO_RETRY = {"COM_BLOCKED", "BAD_PARAMS"}
 
 #: 通道自检阈值（秒）：streaming 状态下连续这么久没有收到任何字节，判「假活」。
-#: 取 60s 是因为 CCO/STA 日志口平时一直有输出、模拟设备口至少每 3s 有 14F2 轮询；
-#: 真静默 60s 基本可断定通道已死，而不是业务空闲。
-RX_STALL_SECONDS = 60.0
+#:
+#: 2026-12-04 实测改口径：原来取 60s，理由是「CCO/STA 日志口平时一直有输出」——
+#: 这条前提当天就不成立。实测 cco-main 静默 155s、sta-main 静默 175s 期间端口
+#: 完全正常（阈值临时放大后零重建，一恢复出字立刻继续计数）。
+#: 60s 于是变成「每静默一分钟就把好好的口拆了重建一次」，而每拆一次：
+#: - pts 号变，应用还握着旧句柄 → 报 `write failed: [Errno 5]`
+#: - rx 计数归零，取证时看着像通道死了
+#: 也就是说这个阈值本身在**制造**它要防的那个现象。
+#:
+#: 取 300s：比实测最长静默（175s）留出近一倍余量，仍能在可接受尺度上抓真死。
+#: 「线程已退出」这类真死另由 _relay_dead 负责（秒级），不再靠这条长阈值兜。
+RX_STALL_SECONDS = 300.0
 
 
 def now_iso() -> str:
@@ -435,6 +444,8 @@ class Supervisor:
         self._status_path = status_path or DEFAULT_STATUS
         self._link_dir = link_dir or DEFAULT_LINK_DIR
         self._stopping = False
+        #: 最近一次拆除：{port, reason, at}（排查重建原因用）
+        self._recent_teardown = None
         self._lock = threading.Lock()
         self._baud_queue: list[tuple[str, str, int]] = []
         self.accept_timeout = 8.0  # agent 打开后多久内必须回连数据口
@@ -600,6 +611,11 @@ class Supervisor:
             self.sessions[pid] = sess
         sess.spec = spec
         sess.state = "opening"
+        # 复用同一个 PortSession 重开时，必须把 stop 清掉（2026-12-04）。
+        # 上一轮的 relay 退出时置了 stop；不清就重开，新起的 relay 一进循环
+        # 就看见 stop 已置、立刻退出，_relay_dead 随即判死 → 每秒拆建一次，
+        # pts 号反复变化、rx 计数反复归零（实测踩到）。
+        sess.stop = threading.Event()
         params = {
             "baudrate": int(spec.get("baudrate") or 115200),
             "bytesize": int(spec.get("bytesize") or 8),
@@ -656,6 +672,11 @@ class Supervisor:
         sess.data_port = 0
 
     def _teardown(self, pid: str, state: str, code: str, reason: str = "") -> None:
+        # 记到 Supervisor 上：sess 被 pop 后多数情况不再放回，挂在 sess 上会丢。
+        self._recent_teardown = {
+            "port": pid, "reason": reason or state or "idle",
+            "at": now_iso(),
+        }
         sess = self.sessions.pop(pid, None)
         if sess is None:
             return
@@ -665,7 +686,13 @@ class Supervisor:
             except AgentError as exc:
                 log("%s 关 handle 失败：%s" % (pid, exc.code))
         sess.teardown()
-        log("%s 已拆除（%s）" % (pid, reason or state or "idle"))
+        why = reason or state or "idle"
+        log("%s 已拆除（%s）" % (pid, why))
+        # 拆除原因同时落进会话对象，供 write_status 上报（2026-12-04）：
+        # 只看 status.json 时，一次重建只能看到 rx 归零、pts 变号，看不出
+        # 是 RX_STALLED / RELAY_DEAD / COM_CHANGED 哪一条干的，排查全靠翻日志。
+        sess.last_teardown_reason = why
+        sess.last_teardown_at = now_iso()
         if state in ("blocked", "absent", "busy", "error", "agent_down"):
             sess.state = state
             if code:
@@ -781,6 +808,9 @@ class Supervisor:
                 "last_error": self.agent_error,
                 "last_ok_at": now_iso() if self.agent_state == "up" else "",
             },
+            # 最近一次拆除的原因（2026-12-04）：排查「口总是自己重建」时，
+            # 只看 ports 只能看到 rx 归零、pts 变号，看不出是哪条判定干的。
+            "recent_teardown": getattr(self, "_recent_teardown", None),
             "ports": ports,
             # 配置新鲜度由桥自己如实报（2026-12-02）：先前恒写 False、也不报载入时刻，
             # 读状态的一方只能退回"进程启动时刻"做基准，改过一次配置就永久误报过期。
