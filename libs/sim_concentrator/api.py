@@ -19,7 +19,9 @@ sim_concentrator.api --port 8781）或挂载到侦听台 create_app。
 """
 from __future__ import annotations
 
+import logging
 import threading
+import time
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException
@@ -40,6 +42,29 @@ from sim_concentrator.scenario_codec import (
 from sim_concentrator import recipes as simcon_recipes
 from shared.serial_mapping import SerialPortCatalog
 from shared.serial_resources import SerialResourceRegistry
+_LOG = logging.getLogger(__name__)
+
+#: 软链正在被重建时打开会报 ENOENT（REQS-0051）。给几次短退避，总等待约 2s，
+#: 够桥完成一次「拆口 → 重建 → 指好软链」（实测桥 reconcile 是秒级）。
+_OPEN_RETRY_TIMES = 5
+_OPEN_RETRY_DELAY_S = 0.5
+
+#: 认作「设备节点暂时不存在」的 errno：ENOENT + ENXIO。
+_MISSING_DEVICE_ERRNOS = {2, 6}
+
+
+def _is_missing_device(exc: BaseException) -> bool:
+    """异常是不是「设备节点暂时不存在」（软链断了/正在重建）。"""
+    errno = getattr(exc, "errno", None)
+    if errno in _MISSING_DEVICE_ERRNOS:
+        return True
+    text = str(exc).lower()
+    if "no such file" in text or "could not open port" in text:
+        return True
+    # pyserial 的 SerialException 常把 errno 塞在 message 里（[Errno 2] ...）
+    return "errno 2" in text or "errno 6" in text
+
+
 from sim_concentrator.serial_io import (
     SerialIO,
     list_serial_port_details,
@@ -249,7 +274,8 @@ def create_simcon_app(prefix: str = "/api/simcon", resource_registry: SerialReso
     catalog = SerialPortCatalog.load()
     app.state.serial_port_catalog = catalog
     app.state.serial_resource_registry = resource_registry or SerialResourceRegistry()
-    _holder = {"io": None, "lock": threading.Lock()}
+    _holder = {"io": None, "lock": threading.Lock(),
+               "selfheal_count": 0, "selfheal_last": None}
     # REQS-0013：1376.2 收发库（单文件 sqlite），会话帧同步落库；缺失时降级为纯帧日志。
     _store = None
     try:
@@ -301,8 +327,52 @@ def create_simcon_app(prefix: str = "/api/simcon", resource_registry: SerialReso
             return details
 
     def _io() -> Optional[SerialIO]:
+        """只读地取当前通道 —— **诊断用**，不动会话。
+
+        ``status`` / ``handle_status`` / ``current_port`` 走这里：它们要如实报告
+        「句柄已经指向旧设备」这件事，不能替用户悄悄重建，否则真出事时看不出来。
+        """
         with _holder["lock"]:
             return _holder["io"]
+
+    def _io_live() -> Optional[SerialIO]:
+        """取**可用**通道（REQS-0051 自愈）：假活就地重建，其余情况原样返回。
+
+        执行路径（step / verify / batch / recipe）走这里。原来它们都是
+        ``io = _io(); if io is None or not io.is_open(): 自建`` ——「开着」就复用。
+        2026-12-07 实测：别处重建口后句柄指着旧 pts，``is_open()`` 仍是 true，
+        于是死通道被一路复用到第一个字节，报 ``[Errno 5]``，用例整轮 blocked，
+        只能人工 ``close`` 再开。
+
+        这里判死即重建，调用方不需要知道；重建沿用通道当前的端口与串口参数。
+        返回 ``None`` 表示「本来就没打开」，由调用方按自己的配置自建。
+        """
+        io = _io()
+        if io is None or not io.is_open():
+            return None
+        if not _io_dead(io):
+            return io
+        detail = ""
+        try:
+            detail = str((io.handle_state() or {}).get("detail") or "")
+        except Exception:  # noqa: BLE001
+            pass
+        with _holder["lock"]:
+            _holder["selfheal_count"] = int(_holder.get("selfheal_count") or 0) + 1
+            _holder["selfheal_last"] = {
+                "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "detail": detail,
+                "port": getattr(io, "port", ""),
+            }
+        _LOG.warning("simcon 通道假死（%s），已自动重建会话", detail or "句柄失效")
+        return _open_io({
+            "port": getattr(io, "port", ""),
+            "baudrate": getattr(io, "baudrate", 9600),
+            "bytesize": getattr(io, "bytesize", 8),
+            "parity": getattr(io, "parity", "N"),
+            "stopbits": getattr(io, "stopbits", 1),
+            "port_identity": getattr(io, "port_identity", None) or {},
+        })
 
     def _auto_ack_responder() -> Responder:
         """常驻自动应答器：模块主动上报回确认，**外加 14H-F2 时钟应答**。
@@ -344,12 +414,33 @@ def create_simcon_app(prefix: str = "/api/simcon", resource_registry: SerialReso
                 return True
         return False
 
+    def _io_dead(io: SerialIO) -> bool:
+        """已开通道是不是**假活**（REQS-0051）：句柄还开着、状态看着正常，其实用不了。
+
+        两处实测缺口都归到这里：
+        - 别处重建口后，句柄指向已失效的旧 pts → 一写就 ``[Errno 5]``；
+        - 软链被拆掉/重建中 → 再写 ``ENOENT``。
+
+        原先 ``_open_io`` 复用一个已打开的通道时只看「端口名 + 串口参数」是否一致，
+        这两类病态参数全对，于是把死通道当成好的返回给调用方，直到第一个字节
+        写失败才暴露，表现为用例 blocked、要人工 close/再 open 才恢复。
+
+        判死就重建会话：调用方（step / verify / batch / 页面）都不需要知道。
+        """
+        probe = getattr(io, "handle_state", None)
+        if not callable(probe):
+            return False
+        try:
+            return str((probe() or {}).get("state") or "") == "stale"
+        except Exception:  # noqa: BLE001 - 体检本身异常不能把正常通道判死
+            return False
+
     def _open_io(resolved: dict[str, Any]) -> SerialIO:
         stale = None
         with _holder["lock"]:
             io = _holder["io"]
             if io is not None and io.is_open():
-                if not _io_mismatch(io, resolved):
+                if not _io_mismatch(io, resolved) and not _io_dead(io):
                     return io
                 # 换口/换参数：先把旧通道摘下来，锁外关闭（close 会等读写线程退出）
                 stale, _holder["io"] = io, None
@@ -358,7 +449,11 @@ def create_simcon_app(prefix: str = "/api/simcon", resource_registry: SerialReso
             stale.close()
             if journal is not None:
                 _sessions.finalize(journal)
-        with _holder["lock"]:
+        # 软链正在被重建的那几秒里，打开会直接报 ENOENT（REQS-0051 第二种症状）。
+        # 这不是配置错，等桥把软链指好就正常；给几次短退避再放弃，别让调用方
+        # 替我们重试（原先只能人工等一会儿再 open）。
+        last_exc: Optional[BaseException] = None
+        for attempt in range(_OPEN_RETRY_TIMES):
             journal = _sessions.open_session(str(resolved["port"]))
             io = SerialIO(
                 port=resolved["port"],
@@ -371,9 +466,24 @@ def create_simcon_app(prefix: str = "/api/simcon", resource_registry: SerialReso
                 journal=journal,
                 auto_responder=_auto_ack_responder(),
             )
-            io.open()
-            _holder["io"] = io
+            try:
+                io.open()
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                try:
+                    _sessions.finalize(journal)
+                except Exception:  # noqa: BLE001
+                    pass
+                if attempt + 1 < _OPEN_RETRY_TIMES and _is_missing_device(exc):
+                    time.sleep(_OPEN_RETRY_DELAY_S)
+                    continue
+                raise
+            with _holder["lock"]:
+                _holder["io"] = io
             return io
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("串口打开失败：未取得可用通道")
 
     def _close_io() -> None:
         with _holder["lock"]:
@@ -447,7 +557,7 @@ def create_simcon_app(prefix: str = "/api/simcon", resource_registry: SerialReso
             }
         task_payload = dict(task_payload)
         task_payload.update(resolved)
-        io = _io()
+        io = _io_live()
         if io is None or not io.is_open():
             # 任务自带串口参数：自建并独占，执行后关闭（帧日志会话保留可查）。
             journal = _sessions.open_session(str(resolved["port"]))
@@ -471,7 +581,7 @@ def create_simcon_app(prefix: str = "/api/simcon", resource_registry: SerialReso
 
     def _run_step_task(payload: dict) -> dict:
         """单步语义执行；串口未开时按 simcon 映射自动打开。"""
-        io = _io()
+        io = _io_live()
         if io is None or not io.is_open():
             resolved = _resolve(
                 payload.get("port"), payload.get("mapping_id"),
@@ -685,7 +795,7 @@ def create_simcon_app(prefix: str = "/api/simcon", resource_registry: SerialReso
         body: {"overrides": {参数key: 值}}。
         """
         try:
-            io = _io()
+            io = _io_live()
             # 复用当前 open 的串口；未打开时 recipe 自建
             return simcon_recipes.run_recipe(
                 recipe_id, request.overrides, io=io if (io and io.is_open()) else None)
@@ -805,7 +915,7 @@ def create_simcon_app(prefix: str = "/api/simcon", resource_registry: SerialReso
         meters = [str(m).strip() for m in (payload.get("meters") or []) if str(m).strip()]
         if not meters:
             raise ValueError("meters 不能为空（12 位表地址列表）")
-        io = _io()
+        io = _io_live()
         if io is None or not io.is_open():
             io = _open_io(_resolve(
                 payload.get("port"), payload.get("mapping_id"),
@@ -940,7 +1050,7 @@ def create_simcon_app(prefix: str = "/api/simcon", resource_registry: SerialReso
     from pathlib import Path as _P
     def _archive_query(start: int, count: int, timeout: float) -> dict:
         from sim_concentrator.deep_app import ArchiveSession, query_archive
-        io = _io()
+        io = _io_live()
         if io is None:
             raise LookupError("串口未打开，请先 open")
         if not hasattr(app.state, "simcon_archive_session"):
@@ -967,7 +1077,7 @@ def create_simcon_app(prefix: str = "/api/simcon", resource_registry: SerialReso
 
     def _online_query(timeout: float) -> dict:
         from sim_concentrator.deep_app import query_online
-        io = _io()
+        io = _io_live()
         if io is None:
             raise LookupError("串口未打开，请先 open")
         return query_online(io, timeout=timeout, profile=load_profile("anhui"))
