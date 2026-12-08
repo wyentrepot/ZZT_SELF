@@ -37,14 +37,22 @@ _DEFAULT_ITEM = "02010100"  # 4 字节 DI：A 相电压（645-2007）
 
 
 def _wire_addr_bytes(addr: str) -> bytes:
-    """12 位地址串 → CCO 档案/devicelist 的 6 字节线上地址。
+    """12 位表地址 → 645/698 帧地址域 6 字节（人读顺序，整字节都不反转）。
 
-    CCO 10H-F2 档案地址按半字节交换展示（如 API 的 990042708102 对应线上
-    99 00 24 07 18 20）；645 读帧必须使用同一线上字节，否则 CCO 查
-    devicelist 失败会降级为广播，表侧不会应答。
+    2026-12-08 台架实测（CCO V3 sv002605 / 模拟电表 123456789012）：
+      - 地址域 ``12 34 56 78 90 12`` → CCO 日志 ``get addr from meterFrame.``，
+        单播下发到 STA，表回 645 应答（电能 1234.56 kWh）；
+      - 地址域 ``21 43 65 87 09 21``（半字节交换，旧实现）→ CCO 日志
+        ``addr not in devlist, bcast mode to meter``，广播下发，表不回数据。
+    10H-F2 档案记录里存的就是这 6 字节（同一次实测回帧：
+    ``… 12 34 56 78 90 12 f1 50 …``）。查档展示的「档案地址」
+    （如 129078563412）是它的整字节反序，与半字节交换无关。
+
+    与 ``case_runner.blocks.common.meter_addr_wire`` 同口径（用例块一直这么发，
+    所以组网抄表能通、并发抄表单抄不通）。
     """
     raw = bytes.fromhex(addr)
-    return bytes(((b & 0x0F) << 4) | ((b & 0xF0) >> 4) for b in raw)
+    return bytes(raw)
 
 
 def _masked_di(item: str) -> bytes:
@@ -65,8 +73,8 @@ def meter_read_645(addr: str, item: str = _DEFAULT_ITEM,
 
     item: 4 字节 DI（8 位 hex），默认 A 相电压 02010100。
     addr_mode:
-      - "wire"：CCO 档案/devicelist 的 6 字节线上地址（默认）
-      - "bcd"：标准 645 BCD 低字节在前（旧行为，适用于 BCD 表地址）
+      - "wire"（默认）：表地址按人读顺序直接当 6 字节地址域（本台实测口径）
+      - "bcd"：整字节反序（老 BCD 低字节在前口径，本台不用）
     """
     a = str(addr).strip()
     if len(a) != 12 or not a.isdigit():
@@ -95,7 +103,7 @@ def meter_read_698(addr: str, item: str = _DEFAULT_OAD,
     现按协议分流：698 构 GET-Request 读帧，645 走 :func:`meter_read_645` 原样。
 
     item: 4 字节 OAD（8 位 hex），默认 20000201（645/698 是两套编号，
-    141 蒸馏卡:33-40）。addr_mode 与 645 同词表（wire=档案线上地址 / bcd=BCD）。
+    141 蒸馏卡:33-40）。addr_mode 与 645 同词表（wire=人读顺序 / bcd=整字节反序）。
     帧口径与 STA 真实下发模板一致（sim_meter/protocol_698.py 模块头）：
     SECURITY-Request(明文) 包 GET-RequestNormal（05 01 PIID OAD TimeTag），
     SA = 0x05 + 6 字节表通信地址，C=0x43（客户机/启动站/用户数据），CA=0x00。
@@ -310,10 +318,20 @@ class BatchReadJob:
             afn = 0x02 if self.mode == "single" else 0xF1
             self._seq += 1
             seq_sent = self._seq
-            # 数据单元 = 规约类型 + 保留 + 长度L(低字节在前, 02 卡
-            # datalen=(buff[3]<<8)+buff[2]) + 电表协议报文
-            proto = bytes([self.protocol_type, 0x00]) \
-                + len(app_payload).to_bytes(2, "little") + app_payload
+            # 数据单元头按 AFN 分两种口径（2026-12-08 台架实测修正）：
+            # - 02H-F1 单抄：规约类型(1B) + 报文长度(1B) + 报文。CCO 侧就是按
+            #   buff[1] 当长度、buff[2] 起扫 645 帧头的；塞进“保留 + L2”会让
+            #   它读到的长度变成 0，地址提不出来 → 广播，表应答收不到。
+            # - F1H-F1 并发抄表：规约类型 + 保留 00 + 长度L(2B 小端) + 报文。
+            if afn == 0x02:
+                if len(app_payload) > 0xFF:
+                    self._row(meter, "error", started=started,
+                              note=f"单抄报文 {len(app_payload)}B 超过 1 字节长度域上限")
+                    return
+                proto = bytes([self.protocol_type, len(app_payload)]) + app_payload
+            else:
+                proto = bytes([self.protocol_type, 0x00]) \
+                    + len(app_payload).to_bytes(2, "little") + app_payload
             raw = build_13762_frame(afn=afn, fn=1, appdata=proto,
                                     direction="down", info={"seq": seq_sent},
                                     address=self._address())

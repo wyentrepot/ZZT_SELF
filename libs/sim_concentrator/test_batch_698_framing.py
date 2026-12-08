@@ -30,10 +30,12 @@ from sim_concentrator import batch as batch_mod
 from sim_concentrator.batch import BatchReadJob, meter_read_645, meter_read_698
 from sim_meter.protocol_698 import parse_698_frame
 
-#: 基准：wire 地址 990042708102（档案线上字节 990024071820）+ OAD 20000201。
+#: 基准：地址 990042708102 按人读顺序直作地址域（99 00 42 70 81 02）+ OAD 20000201。
 #: 逐字节对齐（0041 教训）：改构帧模板必须先改这条基准并说明协议依据。
+#: 2026-12-08 地址口径修正（REQS-0053 台架实测）：地址域不再做半字节交换，
+#: 与 case_runner blocks 的 645 构帧口径一致；本次只改地址 6 字节，APDU/SECURITY 包装未动。
 REQ698_WIRE_990042708102 = (
-    "682C004305990024071820008DA010000805010120000201000110"
+    "682C00430599004270810200263210000805010120000201000110"
     "00000000000000000000000000000000C4CC16"
 )
 
@@ -59,7 +61,7 @@ def test_meter_read_698_parses_back_as_get_request():
     assert parsed.request_type == 1                     # GetRequestNormal
     assert parsed.security == 0x10                      # SECURITY-Request 明文包
     assert parsed.oad == bytes.fromhex("20000201")      # OAD 回显（内层 APDU 解出）
-    assert parsed.addr[1:] == bytes.fromhex("990024071820")  # SA = 05 + wire 地址
+    assert parsed.addr[1:] == bytes.fromhex("990042708102")  # SA = 05 + 人读序地址域
     assert parsed.ca == 0x00 and parsed.control == 0x43
 
 
@@ -113,7 +115,11 @@ def test_read_one_dispatches_by_protocol_type(monkeypatch):
     assert calls == {"m698": 0, "m645": 1}, calls
 
 
-def test_645_builder_unchanged_by_the_fix():
-    """修复不碰 645 路径：645 构帧产物与既有基准逐字节一致（回归锚）。"""
+def test_645_builder_matches_block_layer_baseline():
+    """645 构帧与用例块（blocks/gate.py）同一口径：地址域按人读顺序。
+
+    基准串与 ``blocks/test_meter_expand.F645_GATE`` 逐字节相同——
+    用例块发的帧一直是这样，批量抄表以前发的是半字节交换版本，所以单通双不通。
+    """
     frame = meter_read_645("990042708102", "03300501", "wire")
-    assert frame.hex().upper() == "6899002407182068110434386336E616"
+    assert frame.hex().upper() == "6899004270810268110434386336B816"

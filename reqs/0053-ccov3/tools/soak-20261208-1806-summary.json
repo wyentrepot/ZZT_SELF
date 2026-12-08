@@ -1,0 +1,62 @@
+{
+ "jsonl": "soak-20261208-1806.jsonl",
+ "window": [
+  "2026-12-08T18:06:20",
+  "2026-12-08T18:36:17"
+ ],
+ "submissions": 178,
+ "submit_failures": 0,
+ "success": 178,
+ "success_rate": 1.0,
+ "by_outcome": {
+  "success": 178
+ },
+ "energy_values": {
+  "1234.56": 178
+ },
+ "elapsed_ms_avg": 1325.1,
+ "elapsed_ms_max": 20473,
+ "sta_reboots": 5,
+ "recovery_after_reboot": [
+  {
+   "after_read": 30,
+   "reboot_sent": "2026-12-08T18:11:12",
+   "first_ok_read": 31,
+   "first_ok_latency_ms": 13732,
+   "since_reboot_s": 22.7,
+   "failed_reads_between": 0
+  },
+  {
+   "after_read": 60,
+   "reboot_sent": "2026-12-08T18:16:16",
+   "first_ok_read": 61,
+   "first_ok_latency_ms": 13505,
+   "since_reboot_s": 22.7,
+   "failed_reads_between": 0
+  },
+  {
+   "after_read": 90,
+   "reboot_sent": "2026-12-08T18:21:19",
+   "first_ok_read": 91,
+   "first_ok_latency_ms": 13599,
+   "since_reboot_s": 22.7,
+   "failed_reads_between": 0
+  },
+  {
+   "after_read": 120,
+   "reboot_sent": "2026-12-08T18:26:25",
+   "first_ok_read": 121,
+   "first_ok_latency_ms": 20473,
+   "since_reboot_s": 27.8,
+   "failed_reads_between": 0
+  },
+  {
+   "after_read": 150,
+   "reboot_sent": "2026-12-08T18:31:34",
+   "first_ok_read": 151,
+   "first_ok_latency_ms": 13802,
+   "since_reboot_s": 23.0,
+   "failed_reads_between": 0
+  }
+ ]
+}

@@ -218,7 +218,7 @@ class BatchReadRequest(BaseModel):
     mode: str = "single"            # single=02H-F1 单抄 / batch=F1H-F1 并发抄表
     protocol_type: int = 2          # 00 透明 / 02=645-2007 / 03=698.45
     item: str = "02010100"          # 4 字节 DI（8 位 hex），默认 A 相电压
-    addr_mode: str = "wire"         # wire=CCO 档案/10H-F2 地址；bcd=标准 645 BCD
+    addr_mode: str = "wire"         # wire=表地址人读顺序直作地址域；bcd=整字节反序
     timeout: Optional[float] = None  # 缺省按 expect_rules 档位（单抄59s/并抄99s）
     profile: Optional[str] = None
     port: Optional[str] = None

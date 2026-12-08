@@ -196,9 +196,9 @@ class FakeWindowIO:
 
 
 def test_meter_read_645_shape():
-    raw = meter_read_645("990042708102")  # 默认 A 相电压 + CCO 档案线上地址
+    raw = meter_read_645("990042708102")  # 默认 A 相电压 + 人读序地址域（2026-12-08 实测口径）
     assert raw[0] == 0x68 and raw[-1] == 0x16
-    assert raw[1:7].hex().upper() == "990024071820"
+    assert raw[1:7].hex().upper() == "990042708102"
     assert raw[7] == 0x68
     assert raw[8] == 0x11                 # 读数据请求（不是 0x91 应答）
     assert raw[9] == 0x04
