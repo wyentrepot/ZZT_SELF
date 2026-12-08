@@ -526,6 +526,45 @@ class Supervisor:
         return not relay.is_alive()
 
     # ---- reconcile ----
+    @staticmethod
+    def _link_ok(sess: PortSession) -> bool:
+        """软链现在是否指向本会话的 pts。"""
+        if not sess.pts:
+            return False
+        try:
+            return os.readlink(sess.link) == sess.pts
+        except OSError:
+            return False
+
+    def _ensure_link(self, sess: PortSession) -> None:
+        """软链在不在、指得对不对；不对就补一条。
+
+        2026-12-08 实测缺口：软链被外部删掉之后，``streaming`` 的口**永远不会**
+        重建它——主循环只对 non-streaming 的口调 ``_open``，而 ``_open`` 才建软链。
+        于是状态一直报 ``streaming``、``link`` 字段还写着那个路径，应用一打开就是
+        ``No such file``。当天台架四条软链里少了两条，就是这么来的。
+
+        这里只做「补名字」，不拆会话：PTY 和 pts 都还活着，重建软链对收发零影响。
+        """
+        want = sess.pts
+        if not want:
+            return
+        try:
+            current = os.readlink(sess.link)
+        except OSError:
+            current = None
+        if current == want:
+            return
+        try:
+            os.makedirs(sess.link_dir, exist_ok=True)
+            if os.path.islink(sess.link) or os.path.exists(sess.link):
+                os.unlink(sess.link)
+            os.symlink(want, sess.link)
+            log("%s 软链%s，已补回 → %s"
+                % (sess.id, "缺失" if current is None else "指向 %r 不对" % current, want))
+        except OSError as exc:
+            log("%s 软链补建失败：%r" % (sess.id, exc))
+
     def reconcile(self) -> None:
         cfg = self.load_config()
         wanted = {p["id"]: p for p in cfg["ports"] if p.get("enabled")}
@@ -572,6 +611,9 @@ class Supervisor:
                 if self._relay_dead(sess):
                     self._teardown(pid, "idle", "", reason="RELAY_DEAD")
                     continue
+                # 软链自检（2026-12-08）：名字被删/指错就补回来，否则口「看着
+                # 正常、打不开」。放在各项拆除判定之后，避免刚拆完又补。
+                self._ensure_link(sess)
                 # 没换口也要把新 spec 带过去（2026-12-02）：原来只在 _open 时赋值，
                 # streaming 的口拿不到新配置，只改波特率时会话里还是旧值。
                 sess.spec = spec
@@ -758,6 +800,10 @@ class Supervisor:
                 ),
                 "physical": physical,
                 # 新字段
+                # 软链自检（2026-12-08）：状态是 streaming 但名字不在/指错时，
+                # 上层拿到的信息必须能看出这一点——当天四个口一起「正常、打不开」，
+                # 就是状态只报了连接、没报名字。
+                "link_ok": self._link_ok(sess),
                 "state": sess.state,
                 "handle": sess.handle,
                 "data_port": sess.data_port,
@@ -842,11 +888,20 @@ class Supervisor:
 
     # ---- 主循环 ----
     def cleanup_stale_links(self) -> None:
+        """清掉本目录里**不属于任何启用口**的软链。
+
+        原实现会把这个目录下所有软链一并删掉（2026-12-08 实测后果）：只要第二个
+        supervisor 起来过一次，正在跑的那份的名字就全被清空，而它自己不会重建，
+        于是四个口「状态正常、个个打不开」。现在只删和启用口无关的名字。
+        """
+        keep = set(self.enabled_ports())
         try:
             names = os.listdir(self._link_dir)
         except OSError:
             return
         for name in names:
+            if name in keep:
+                continue
             path = os.path.join(self._link_dir, name)
             if os.path.islink(path):
                 try:

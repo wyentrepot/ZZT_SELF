@@ -480,3 +480,50 @@ def test_reopen_resets_stop_event(env):
 
     assert sess.stop.is_set() is False, "重开必须重置 stop，否则新 relay 一起就死"
     assert sess.state == "streaming"
+
+
+def test_recreates_link_deleted_while_streaming(env):
+    """软链被外部删掉后必须自己补回（2026-12-08 实测：删了不补，状态照样报正常）。"""
+
+    sup, _agent, _cfg, link_dir, status = env
+    sup.reconcile()
+    sess = sup.sessions["cco-main"]
+    assert sess.state == "streaming"
+    link = link_dir / "cco-main"
+    os.unlink(link)
+    assert not link.exists()
+
+    sup.reconcile()
+
+    assert link.is_symlink(), "streaming 的口丢了软链，reconcile 必须补回"
+    assert os.readlink(link) == sess.pts
+    # 会话本身不能被拆（补名字不该影响正在跑的收发）
+    assert sup.sessions["cco-main"] is sess
+    assert sess.state == "streaming"
+
+
+def test_status_reports_link_missing(env):
+    """状态不能只报连接：名字不在时必须能看出来。"""
+
+    sup, _agent, _cfg, link_dir, status = env
+    sup.reconcile()
+    os.unlink(link_dir / "cco-main")
+    sup.write_status()
+    port = json.loads(status.read_text(encoding="utf-8"))["ports"]["cco-main"]
+    assert port["state"] == "streaming"
+    assert port["link_ok"] is False
+
+
+def test_cleanup_keeps_enabled_port_links(env):
+    """清理不能把启用口的名字一并删掉（原实现会清空整个目录）。"""
+
+    sup, _agent, _cfg, link_dir, _status = env
+    sup.reconcile()
+    assert (link_dir / "cco-main").is_symlink()
+    other = link_dir / "stale-one"
+    os.symlink("/dev/pts/999", other)
+
+    sup.cleanup_stale_links()
+
+    assert (link_dir / "cco-main").is_symlink(), "启用口的名字不能被清掉"
+    assert not other.exists(), "无关的名字要清掉"
