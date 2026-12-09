@@ -433,7 +433,8 @@ class LogFileService:
         with self._status_lock:
             result = dict(self._status)
             result["index_id"] = self._index_id
-            return result
+        result["parse"] = self._parse_state()
+        return result
 
     def reset_index(self) -> dict:
         """清空并重建索引（供串口模式启动时调用，保证从干净库开始）。
@@ -526,6 +527,7 @@ class LogFileService:
         minute_prev_abs_ms = None
         last_log_time = ""
 
+        batch_parser = self._parser_available()
         with source.open("rb") as stream, self._connect() as connection:
             insert_sql = """
                 INSERT INTO frames (
@@ -573,30 +575,20 @@ class LogFileService:
                     record = LogRecord(record.sequence, last_log_time, record.hex_frame)
                 last_log_time = record.log_time
 
-                summary_json = None
-                parse_error = None
-                simple = {}
-                if self.parser is not None:
-                    try:
-                        parsed = self.parser.parse_summary(record.hex_frame)
-                        simple = parsed.get("simple", {})
-                        summary_json = json.dumps(simple, ensure_ascii=False)
-                    except Exception as exc:
-                        error_count += 1
-                        parse_error = str(exc)
+                deep = self._deep_columns(record.hex_frame, parser=batch_parser)
+                simple = deep["simple"]
+                summary_json = deep["summary_json"]
+                parse_error = deep["parse_error"]
+                if parse_error:
+                    error_count += 1
 
                 # 分析物化列：NID 以 summary 的 SNID（DLL 权威）优先，缺失时
                 # FCH 解码兜底；FrmType/Detail 直接取 summary 值。
-                nid = network_assessment.snid_to_int(simple.get("SNID"))
-                if nid is None:
-                    nid = network_assessment.extract_nid(record.hex_frame)
-                raw_frm = simple.get("FrmType")
-                frm_type = str(raw_frm) if raw_frm is not None else None
-                assess_detail = (
-                    1 if network_assessment.detail_is_assessable(simple.get("Detail")) else 0
-                )
+                nid = deep["nid"]
+                frm_type = deep["frm_type"]
+                assess_detail = deep["assess_detail"]
 
-                trace = self._trace_material(simple, record.hex_frame)
+                trace = deep["trace"]
                 cursor = connection.execute(
                     insert_sql,
                     (
@@ -688,6 +680,77 @@ class LogFileService:
         return message
 
     # -- 通信流追踪物化列（需求 0009）---------------------------------------
+
+    def _parser_available(self):
+        """当前是否有可用的深度解析后端。
+
+        解析后端是运行期可重探测的门面（``ParserBackend``）：none 档时**不要**
+        逐帧调用——那会把 2.7 万帧全部记成 parse_error，而真实原因是「档位
+        没接上」。这里只问一次档位，缺档就整段跳过，索引照常入兜底列。
+        """
+        parser = self.parser
+        if parser is None:
+            return None
+        state_getter = getattr(parser, "state", None)
+        if callable(state_getter):
+            try:
+                if (state_getter() or {}).get("parse_backend") == "none":
+                    return None
+            except Exception:  # noqa: BLE001 - 状态读不到就按可用处理，别让索引停摆
+                pass
+        return parser
+
+    def _deep_columns(self, hex_frame: str, parser=None) -> dict:
+        """一帧 → 深度解析物化列（建索引与补解析**共用**这一处口径）。
+
+        parser 可由调用方传入：整批解析时只用判定一次档位，别逐帧探网关。
+        """
+        summary_json = None
+        parse_error = None
+        simple: dict = {}
+        if parser is None:
+            parser = self._parser_available()
+        if parser is not None:
+            try:
+                parsed = parser.parse_summary(hex_frame)
+                simple = parsed.get("simple", {})
+                self.normalize_summary_addr(simple, hex_frame)
+                summary_json = json.dumps(simple, ensure_ascii=False)
+            except Exception as exc:  # noqa: BLE001 - 单帧坏帧不该断整份索引
+                parse_error = str(exc)
+        nid = network_assessment.snid_to_int(simple.get("SNID"))
+        if nid is None:
+            nid = network_assessment.extract_nid(hex_frame)
+        raw_frm = simple.get("FrmType")
+        return {
+            "summary_json": summary_json,
+            "parse_error": parse_error,
+            "simple": simple,
+            "nid": nid,
+            "frm_type": str(raw_frm) if raw_frm is not None else None,
+            "assess_detail": (
+                1 if network_assessment.detail_is_assessable(simple.get("Detail")) else 0
+            ),
+            "trace": self._trace_material(simple, hex_frame),
+        }
+
+    @staticmethod
+    def normalize_summary_addr(simple: dict, raw_hex: str) -> None:
+        """把 DLL 输出的站点地址还原成帧内实际的 12 位地址（就地改写 summary）。
+
+        DLL 对双模管理帧的「站点MAC地址」按 6 字节读，常见结果是前补 00 00 的 4 字节
+        核心（帧内 13 91 63 14 00 00 → 输出 000013916314），湖南现场的表地址口径是
+        139163140000。只在帧内确实存在「核心+0000」这 6 个字节时改写，找不到保持原值，
+        不做无证据的猜测。
+        """
+        if not raw_hex:
+            return
+        addr = str(simple.get("ADDR") or "").upper()
+        if len(addr) != 12 or not addr.startswith("0000"):
+            return
+        target = addr[4:] + "0000"
+        if target in raw_hex.replace(" ", "").upper():
+            simple["ADDR"] = target
 
     @staticmethod
     def _trace_material(simple: dict, raw_hex: str) -> dict:
@@ -2176,16 +2239,163 @@ class LogFileService:
 
     def list_indexes(self) -> dict:
         if self._index_registry is None:
-            return {"current_index_id": self._index_id, "indexes": []}
+            return {"current_index_id": self._index_id, "indexes": [],
+                    "parse": self._parse_state()}
+        indexes = self._index_registry.list_indexes()
+        for item in indexes[:30]:  # 深度统计只给最近的若干个，避免一屏几十个库反复开
+            item.update(self._deep_stats(item.get("index_id")))
         return {
             "current_index_id": self._index_registry.current_index_id(),
-            "indexes": self._index_registry.list_indexes(),
+            "indexes": indexes,
+            "parse": self._parse_state(),
         }
 
     def list_index_frames(self, index_id: str, **filters) -> dict:
         page = self.open_index(index_id).list_frames(**filters)
         page["index_id"] = index_id
+        parse = self._parse_state()
+        page["parse"] = parse
+        stats = self._deep_stats(index_id)
+        if stats:
+            page["deep_parse"] = stats
+            if stats.get("missing"):
+                if parse.get("parse_backend") == "none":
+                    page["reparse_hint"] = (
+                        "该索引有 %d 帧深度字段为空：当前解析后端=none（原因=%s），"
+                        "先把网关恢复；恢复后 wb listener reparse 补解析，无需重启工作台"
+                        % (stats["missing"], parse.get("reason") or "none")
+                    )
+                else:
+                    page["reparse_hint"] = (
+                        "该索引有 %d 帧深度字段为空（建索引时后端不可用）："
+                        "wb listener reparse 就地补解析（仅当前索引），或对源日志重新建索引"
+                        % stats["missing"]
+                    )
         return page
+
+    def _parse_state(self) -> dict:
+        """解析后端状态（门面有 state() 就用它，旧式 service 只报档位）。"""
+        getter = getattr(self.parser, "state", None)
+        if callable(getter):
+            try:
+                state = dict(getter())
+                state.setdefault("parse_backend", "local")
+                return state
+            except Exception:  # noqa: BLE001
+                pass
+        if self.parser is None:
+            return {"parse_backend": "none", "reason": "not_configured",
+                    "detail": "未提供解析库", "how_to_fix": ""}
+        return {"parse_backend": getattr(self.parser, "parse_backend", "local"),
+                "reason": "", "detail": "", "how_to_fix": ""}
+
+    #: 深度字段为空的判定（建索引时后端不可用的行）
+    _EMPTY_DEEP_SQL = (
+        "summary_json IS NULL OR TRIM(COALESCE(summary_json, '')) IN ('', 'null', '{}')"
+    )
+
+    def _index_db_path(self, index_id: str) -> Path:
+        if self._index_registry is not None:
+            return self._index_registry.database_path_for(index_id)
+        if index_id != self._index_id:
+            raise KeyError(index_id)
+        return self.database_path
+
+    def _deep_stats(self, index_id: str) -> dict:
+        """索引的深度解析覆盖度：总帧 / 已深解 / 缺深度 / 解析错误帧。"""
+        try:
+            path = self._index_db_path(index_id)
+        except KeyError:
+            return {}
+        if not path.is_file():
+            return {}
+        try:
+            connection = sqlite3.connect(
+                f"file:{path.as_posix()}?mode=ro", uri=True, timeout=15
+            )
+        except sqlite3.Error:
+            return {}
+        try:
+            frames = connection.execute("SELECT COUNT(*) FROM frames").fetchone()[0]
+            missing = connection.execute(
+                f"SELECT COUNT(*) FROM frames WHERE {self._EMPTY_DEEP_SQL}"
+            ).fetchone()[0]
+            errors = connection.execute(
+                "SELECT COUNT(*) FROM frames WHERE parse_error IS NOT NULL"
+            ).fetchone()[0]
+        except sqlite3.Error:
+            return {}
+        finally:
+            connection.close()
+        return {"frames": frames, "deep_frames": frames - missing,
+                "missing": missing, "parse_errors": errors}
+
+    def reparse_current(self, index_id: Optional[str] = None,
+                        limit: Optional[int] = None) -> dict:
+        """用当前后端补解析**当前索引**里深度字段为空的帧（只补空，不覆盖已有结果）。
+
+        历史 ``idx-*`` 保持只读口径：不就地改写，返回提示让调用方对源日志重新建索引。
+        """
+        if self._read_only:
+            raise RuntimeError("只读索引视图不支持补解析")
+        current_id = self._index_id
+        if self._index_registry is not None:
+            current_id = self._index_registry.current_index_id() or current_id
+        if index_id and index_id != current_id:
+            raise RuntimeError(
+                "%s 不是当前索引（当前=%s）：历史索引库按只读口径不动，"
+                "请对源日志重新建索引（wb listener index <path>）" % (index_id, current_id)
+            )
+        if self._parser_available() is None:
+            raise RuntimeError(
+                "解析后端为 none，无法补解析：先恢复解析网关（/api/version 的 "
+                "parse.how_to_fix），恢复后直接重跑本操作"
+            )
+        started = time.time()
+        scanned = updated = failed = 0
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"SELECT id, raw_hex FROM frames WHERE {self._EMPTY_DEEP_SQL} ORDER BY id"
+            ).fetchall()
+            missing_total = len(rows)
+            if limit:
+                rows = rows[: int(limit)]
+            for row in rows:
+                scanned += 1
+                deep = self._deep_columns(row["raw_hex"])
+                if deep["summary_json"] is None:
+                    failed += 1
+                    continue
+                trace = deep["trace"]
+                connection.execute(
+                    """
+                    UPDATE frames SET summary_json = ?, parse_error = ?, nid = ?,
+                        frm_type = ?, assess_detail = ?, app_port = ?, app_id = ?,
+                        msg_seq = ?, flow_dir = ?, meter_addrs = ?, sta_tei = ?,
+                        ori_tei = ?, ack_peer = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        deep["summary_json"], deep["parse_error"], deep["nid"],
+                        deep["frm_type"], deep["assess_detail"],
+                        trace["app_port"], trace["app_id"], trace["msg_seq"],
+                        trace["flow_dir"], trace["meter_addrs"], trace["sta_tei"],
+                        trace["ori_tei"], trace["ack_peer"], row["id"],
+                    ),
+                )
+                updated += 1
+                if updated % 500 == 0:
+                    connection.commit()
+        return {
+            "index_id": current_id,
+            "missing_total": missing_total,
+            "scanned": scanned,
+            "updated": updated,
+            "failed": failed,
+            "remaining": max(0, missing_total - scanned),
+            "elapsed_s": round(time.time() - started, 3),
+            "parse": self._parse_state(),
+        }
 
     def get_index_frame(self, index_id: str, frame_id: int) -> dict:
         frame = self.open_index(index_id).get_frame(frame_id)
@@ -2282,8 +2492,9 @@ class LogFileService:
         insert_sql = """
             INSERT INTO frames (
                 sequence, log_time, byte_length, raw_hex, summary_json, parse_error,
+                nid, frm_type, assess_detail,
                 app_port, app_id, msg_seq, flow_dir, meter_addrs, sta_tei, ori_tei, ack_peer
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
         insert_minute_sql = """
             INSERT INTO minute_reports (
@@ -2293,20 +2504,14 @@ class LogFileService:
                 application_error
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
+        batch_parser = self._parser_available()
         with self._connect() as connection:
             for sequence, log_time, hex_frame in records:
-                simple = {}
-                summary_json = None
-                parse_error = None
-                if self.parser is not None:
-                    try:
-                        parsed = self.parser.parse_summary(hex_frame)
-                        simple = parsed.get("simple", {})
-                        summary_json = json.dumps(simple, ensure_ascii=False)
-                    except Exception as exc:
-                        parse_error = str(exc)
-
-                trace = self._trace_material(simple, hex_frame)
+                # 与建索引同一处口径（_deep_columns）：串口实时采集的帧也要有
+                # NID/FrmType/Detail，否则实时帧的深度列永远是空的。
+                deep = self._deep_columns(hex_frame, parser=batch_parser)
+                simple = deep["simple"]
+                trace = deep["trace"]
                 cursor = connection.execute(
                     insert_sql,
                     (
@@ -2314,8 +2519,9 @@ class LogFileService:
                         log_time,
                         len(hex_frame.split()),
                         hex_frame,
-                        summary_json,
-                        parse_error,
+                        deep["summary_json"],
+                        deep["parse_error"],
+                        deep["nid"], deep["frm_type"], deep["assess_detail"],
                         trace["app_port"], trace["app_id"], trace["msg_seq"],
                         trace["flow_dir"], trace["meter_addrs"], trace["sta_tei"],
                         trace["ori_tei"], trace["ack_peer"],

@@ -108,3 +108,63 @@ class RemoteHplcParser:
             resp.raise_for_status()
         except httpx.HTTPError as exc:
             raise RemoteParseError(f"远程解析请求失败：{exc}") from exc
+
+
+#: 探测失败原因码（供 CLI/接口原样展示，不翻译成模糊描述）
+PROBE_OK = ""
+PROBE_NOT_CONFIGURED = "not_configured"
+PROBE_UNREACHABLE = "unreachable"
+PROBE_DLL_UNAVAILABLE = "dll_unavailable"
+PROBE_BAD_RESPONSE = "bad_response"
+
+#: 恢复方法（none 档时随状态一起返回，人不用再去翻文档）
+HOW_TO_FIX = (
+    "在 Windows 侧启动解析网关（桌面 wsl环境部署.bat 第 4 项，或 "
+    "powershell -File tools/scripts/uart-map.ps1 -Action start-gateway）；"
+    "网关起来后工作台会在重探测周期内自动接上，不需要重启工作台进程"
+)
+
+
+def probe_remote_parse(url: Optional[str] = None, timeout: float = 2.0,
+                       transport=None) -> dict:
+    """轻探远程解析服务：**不抛异常**，把「能不能用」和「为什么不能用」分开报。
+
+    返回 ``{ok, backend, url, reason, detail}``：
+
+    - ``ok=True``：``/api/version`` 200 且响应是 JSON → 网关在线、DLL 已加载；
+    - ``reason=not_configured``：既没给地址也没配 ``HPLC_REMOTE_PARSE_URL``/配置文件；
+    - ``reason=unreachable``：连不上/超时/非 2xx；
+    - ``reason=dll_unavailable``：网关在线但没加载 DLL（503）；
+    - ``reason=bad_response``：200 但不是预期 JSON。
+
+    探测只发一个 GET，超时默认 2s，可安全地在请求路径上按 TTL 复用。
+    """
+    target = (url or resolve_remote_parse_url() or "").strip()
+    base = {"backend": "remote", "url": target}
+    if not target:
+        return {**base, "ok": False, "reason": PROBE_NOT_CONFIGURED,
+                "detail": "未配置远程解析服务（config/remote_parse.json 或 HPLC_REMOTE_PARSE_URL 为空）"}
+    kwargs = {"timeout": timeout}
+    if transport is not None:
+        kwargs["transport"] = transport
+    try:
+        with httpx.Client(base_url=target.rstrip("/"), **kwargs) as client:
+            resp = client.get("/api/version")
+    except Exception as exc:  # noqa: BLE001 - 网络类异常一律按不可达
+        return {**base, "ok": False, "reason": PROBE_UNREACHABLE,
+                "detail": f"{type(exc).__name__}: {exc}"}
+    if resp.status_code == 503:
+        return {**base, "ok": False, "reason": PROBE_DLL_UNAVAILABLE,
+                "detail": f"网关在线但解析库未加载（503）：{resp.text[:160]}"}
+    if resp.status_code != 200:
+        return {**base, "ok": False, "reason": PROBE_UNREACHABLE,
+                "detail": f"HTTP {resp.status_code}: {resp.text[:160]}"}
+    try:
+        data = resp.json()
+    except ValueError:
+        return {**base, "ok": False, "reason": PROBE_BAD_RESPONSE,
+                "detail": f"/api/version 返回非 JSON：{resp.text[:160]}"}
+    if not isinstance(data, dict):
+        return {**base, "ok": False, "reason": PROBE_BAD_RESPONSE,
+                "detail": f"/api/version 返回了非对象：{type(data).__name__}"}
+    return {**base, "ok": True, "reason": PROBE_OK, "detail": "网关在线", "version": data}

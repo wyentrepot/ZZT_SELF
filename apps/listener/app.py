@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
@@ -27,6 +28,7 @@ from listener.index_registry import ListenerIndexRegistry
 from listener.log_service import LogFileService
 from listener.serial_service import SerialCaptureService
 from listener.nwk_service import NwkService
+from listener.parser_backend import ParseBackendUnavailable, ParserBackend
 from listener.trace_service import FeatureError, TraceService
 
 
@@ -108,6 +110,37 @@ def _build_parser_service():
         except Exception:
             remote.close()
     return None
+
+
+def _build_parser_backend(**kwargs) -> ParserBackend:
+    """运行期可重探测的解析后端（TTL 重探 + 失败置脏）。
+
+    与 ``_build_parser_service`` 的区别：后者是「启动时定死一档」，本函数返回的
+    门面会在网关后起/掉线恢复后自动接上，不需要重启工作台进程。
+    """
+    return ParserBackend(**kwargs)
+
+
+def _parse_state(service) -> dict:
+    """取解析后端状态；兼容 None（测试/降级）与旧式 ParserService。"""
+    getter = getattr(service, "state", None)
+    if callable(getter):
+        try:
+            state = dict(getter())
+            state.setdefault("parse_backend", "local")
+            return state
+        except Exception:  # noqa: BLE001 - 状态读取失败不该拖垮接口
+            pass
+    if service is None:
+        return {
+            "parse_backend": "none",
+            "reason": "not_configured",
+            "detail": "未提供解析库，也未配置远程解析服务",
+            "remote_url": (remote_parser.resolve_remote_parse_url() or "").strip(),
+            "how_to_fix": remote_parser.HOW_TO_FIX,
+        }
+    return {"parse_backend": getattr(service, "parse_backend", "local"),
+            "reason": "", "detail": "", "how_to_fix": ""}
 
 
 def _list_serial_devices():
@@ -240,15 +273,16 @@ def create_app(service: ParserService, log_service=None, serial_service=None) ->
             "frame_filter_api_revision": 2,
             "serial_api_revision": 1,
         }
-        if service is None:
-            base["dll_available"] = False
-            base["parse_backend"] = "none"
+        state = _parse_state(service)
+        base["parse_backend"] = state.get("parse_backend", "none")
+        base["parse"] = state
+        base["dll_available"] = base["parse_backend"] != "none"
+        if base["parse_backend"] == "none":
             base["name"] = "侦听台"
             base["version"] = "0.1.0"
             base["date"] = ""
+            base["parse_hint"] = state.get("how_to_fix", "")
             return base
-        base["dll_available"] = True
-        base["parse_backend"] = getattr(service, "parse_backend", "local")
         base.update(service.version())
         return base
 
@@ -261,6 +295,14 @@ def create_app(service: ParserService, log_service=None, serial_service=None) ->
             )
         try:
             return service.parse(request.hex)
+        except ParseBackendUnavailable as exc:
+            state = exc.state
+            raise HTTPException(
+                status_code=503,
+                detail="深度解析不可用（parse_backend=none，原因=%s）：%s。%s"
+                       % (state.get("reason") or "none", state.get("detail") or "",
+                          state.get("how_to_fix") or ""),
+            ) from exc
         except FrameValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except remote_parser.RemoteParseError as exc:
@@ -845,7 +887,7 @@ def create_app(service: ParserService, log_service=None, serial_service=None) ->
 
 # ---------- 模块级装配（供 uvicorn / 测试引用 module-level `app`）----------
 # DLL 缺失（WSL 等环境）时 parser_service 降级为 None，串口/日志功能不受影响。
-parser_service = _build_parser_service()
+parser_service = _build_parser_backend()
 listener_index_registry = ListenerIndexRegistry(DEFAULT_INDEXES_DIR)
 log_file_service = LogFileService(
     parser_service, DEFAULT_INDEX, index_registry=listener_index_registry
