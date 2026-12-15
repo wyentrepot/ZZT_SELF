@@ -190,7 +190,34 @@ def test_blocked_tears_down_and_does_not_retry(env):
     assert sess.retry_at == 0.0  # blocked 不重试
     before = len(agent.opens)
     sup.reconcile()
+    sup.reconcile()
+    sup.reconcile()
     assert len(agent.opens) == before
+    assert sup.sessions["cco-main"].state == "blocked"
+
+    # 解禁后必须自动恢复（盲测 2026-12-15：原来 blocked 卡死，只能重启）
+    agent.blocked.clear()
+    sup.reconcile()
+    assert sup.sessions["cco-main"].state == "streaming"
+    assert len(agent.opens) == before + 1
+
+
+def test_open_bad_params_marks_error_then_recovers(env, tmp_path):
+    """配置参数非法：如实报 error，不许永远卡在 opening；修好自动恢复。"""
+    sup, _agent, cfg_path, _link_dir, _status = env
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg["ports"][0]["bytesize"] = "x"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    os.utime(cfg_path, (time.time() + 1, time.time() + 1))
+    sup.reconcile()
+    sess = sup.sessions["cco-main"]
+    assert sess.state == "error"
+    assert sess.last_error_code == "BAD_PARAMS"
+    cfg["ports"][0]["bytesize"] = 8
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    os.utime(cfg_path, (time.time() + 1, time.time() + 1))
+    sup.reconcile()
+    assert sup.sessions["cco-main"].state == "streaming"
 
 
 def test_absent_backs_off(env):
@@ -222,8 +249,15 @@ def test_agent_down_degrades(env):
     agent.stop()
     sup.reconcile()
     assert sup.agent_state == "down"
-    sess = sup.sessions.get("cco-main")
-    assert sess is not None and sess.state == "agent_down"
+    # 2026-12-15 起对端数据连接关闭 relay 如实退出（EOF 不再空转装活）：
+    # 代理一死通道就是死的，会话按 RELAY_DEAD 拆掉，等代理回来重开——
+    # 不再出现「agent_down 状态挂在已死的通道上」。
+    deadline = time.time() + 2.0
+    while "cco-main" in sup.sessions and time.time() < deadline:
+        time.sleep(0.05)
+        sup.reconcile()
+    assert "cco-main" not in sup.sessions
+    assert (link_dir / "cco-main").is_symlink() is False
     sup.write_status()
     data = json.loads(status.read_text(encoding="utf-8"))
     assert data["agent"]["state"] == "down"
@@ -479,7 +513,33 @@ def test_reopen_resets_stop_event(env):
     sup._open("cco-main", sess.spec)
 
     assert sess.stop.is_set() is False, "重开必须重置 stop，否则新 relay 一起就死"
-    assert sess.state == "streaming"
+
+
+def test_relay_exits_on_peer_eof():
+    """对端关数据连接 → relay 必须退出并留原因（2026-12-15 修 EOF 空转）。
+
+    原实现把 recv 的 b"" 当「没数据」继续转圈：线程不退出（_relay_dead
+    看不见）、口假活、白烧 CPU。
+    """
+    import pty as pty_mod
+
+    sess = ctl.PortSession({"id": "eof-test", "windows_com": "COM12", "baudrate": 115200},
+                           link_dir="/tmp/serial-ctl-eof-test")
+    master_fd, slave_fd = pty_mod.openpty()
+    agent_side, peer = socket.socketpair()
+    sess.sock = agent_side
+    sess.master_fd = master_fd
+    sess.slave_fd = slave_fd  # 由会话持有，防止 GC 关掉导致 master 读 EIO
+    sess.pts = os.ttyname(slave_fd)
+    th = threading.Thread(target=sess.relay, daemon=True)
+    th.start()
+    time.sleep(0.1)
+    peer.close()  # 对端（Windows 代理）关闭数据连接
+    deadline = time.time() + 3.0
+    while th.is_alive() and time.time() < deadline:
+        time.sleep(0.02)
+    assert not th.is_alive(), "EOF 后 relay 必须退出，不许空转"
+    assert "EOF" in sess.last_error
 
 
 def test_recreates_link_deleted_while_streaming(env):

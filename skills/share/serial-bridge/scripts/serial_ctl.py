@@ -113,6 +113,15 @@ def atomic_write_json(path: str, payload) -> None:
     os.replace(tmp, path)
 
 
+def _int_or(value, default: int) -> int:
+    """配置值转 int，转不动就用默认——状态文件不能被一份坏配置炸掉
+    （盲测 2026-12-15：bytesize 写成 "x" 时 status_payload 直接 ValueError）。"""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 # ---------------------------------------------------------------- agent 客户端
 
 class AgentError(Exception):
@@ -337,10 +346,11 @@ class PortSession:
     def relay(self) -> None:
         sock = self.sock
         master = self.master_fd
+        stop = self.stop  # 只碰自己这一代的 stop：重开会换新 Event，老线程不许碰新的
         if sock is None or master is None:
             return
         sock.setblocking(False)
-        while not self.stop.is_set():
+        while not stop.is_set():
             try:
                 readable, _, _ = select.select([sock, master], [], [], 0.5)
             except (OSError, ValueError):
@@ -349,8 +359,14 @@ class PortSession:
                 try:
                     data = sock.recv(65536)
                 except (BlockingIOError, InterruptedError):
-                    data = b""
+                    data = None
                 except OSError:
+                    break
+                if data == b"":
+                    # 2026-12-15 修 EOF 空转（0056 P4）：对端关了数据连接后 recv
+                    # 恒返回 b""，原实现把 b"" 当「没数据」继续转圈——线程不退出
+                    # （_relay_dead 看不见）、口一直假活，还烧 CPU。EOF 必须退出。
+                    self.last_error = "对端数据连接已关闭（EOF）"
                     break
                 if data:
                     self.rx_bytes += len(data)
@@ -377,11 +393,15 @@ class PortSession:
                         sock.sendall(data)
                     except OSError:
                         break
-        self.stop.set()
+        stop.set()
 
     def watch_termios(self, on_change) -> None:
         """应用改 PTY 速率时通知 Windows 重开 COM（契约 baud 端点）。"""
-        while not self.stop.wait(0.25):
+        fd = self.slave_fd  # 老线程只盯自己这一代；通道被回收/重建就退出
+        stop = self.stop  # 同 relay：老线程不许碰新 Event
+        while not stop.wait(0.25):
+            if self.slave_fd is not fd:
+                return
             baud = self.current_pty_baud()
             if baud and baud != self.desired_baud:
                 on_change(self, baud)
@@ -589,6 +609,10 @@ class Supervisor:
                 continue
             sess = self.sessions[pid]
             com = str(spec.get("windows_com") or "").upper()
+            if sess.state != "streaming":
+                # blocked/error 等状态不再重复拆（盲测发现 2026-12-15：blocked
+                # 会话每轮被拆一次又被放回，再被 _open 反复撞 409）；恢复交给第二段
+                continue
             if snapshot is not None and com in ports_view and ports_view[com].get("blocked"):
                 self._teardown(pid, "blocked", "COM_BLOCKED")
                 continue
@@ -641,6 +665,12 @@ class Supervisor:
             sess = self.sessions.get(pid)
             if sess is not None and sess.state in ("streaming", "opening"):
                 continue
+            if sess is not None and sess.state == "blocked":
+                com = str(spec.get("windows_com") or "").upper()
+                if snapshot is not None and com in ports_view and ports_view[com].get("blocked"):
+                    continue  # 契约：COM_BLOCKED 不重试，直到禁用表里消失
+                sess.clear_error()  # 解禁了：恢复重开（2026-12-15 盲测发现补的恢复路径）
+                sess.state = "idle"
             if sess is not None and sess.retry_at and self.clock() < sess.retry_at:
                 continue
             self._open(pid, spec)
@@ -652,18 +682,35 @@ class Supervisor:
             sess = PortSession(spec, self._link_dir)
             self.sessions[pid] = sess
         sess.spec = spec
+        # 复用会话重开前，先收掉上一轮的通道残留（2026-12-15）：旧 fd 不收，
+        # 旧 relay 挂着已关的 fd 空转、新口开出来 fd 泄漏、老 watch 线程越积越多。
+        # 只关通道资源，不动 stop（下一行才重置，新 relay 才能活）。
+        self._recycle_channel(sess)
+        # 参数先于 opening 组装（盲测发现 2026-12-15）：配置里 bytesize 之类
+        # 写成非数字时，原实现已置 opening 再抛 ValueError，这个口从此永远
+        # 卡在 opening 被跳过，配置修好也不重试。现在置 error 如实上报，
+        # 配置修好后下一轮自动重开。
+        try:
+            params = {
+                "baudrate": int(spec.get("baudrate") or 115200),
+                "bytesize": int(spec.get("bytesize") or 8),
+                "parity": str(spec.get("parity") or "N").upper(),
+                "stopbits": int(spec.get("stopbits") or 1),
+            }
+        except (TypeError, ValueError) as exc:
+            sess.state = "error"
+            sess.last_error_code = "BAD_PARAMS"
+            sess.last_error = "配置参数非法：%s" % exc
+            sess.last_error_at = now_iso()
+            sess.retry_at = 0.0
+            log("%s 配置参数非法：%r" % (pid, exc))
+            return
         sess.state = "opening"
         # 复用同一个 PortSession 重开时，必须把 stop 清掉（2026-12-04）。
         # 上一轮的 relay 退出时置了 stop；不清就重开，新起的 relay 一进循环
         # 就看见 stop 已置、立刻退出，_relay_dead 随即判死 → 每秒拆建一次，
         # pts 号反复变化、rx 计数反复归零（实测踩到）。
         sess.stop = threading.Event()
-        params = {
-            "baudrate": int(spec.get("baudrate") or 115200),
-            "bytesize": int(spec.get("bytesize") or 8),
-            "parity": str(spec.get("parity") or "N").upper(),
-            "stopbits": int(spec.get("stopbits") or 1),
-        }
         sess.desired_baud = params["baudrate"]
         listen = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listen.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -712,6 +759,25 @@ class Supervisor:
                 setattr(sess, attr, None)
         sess.handle = ""
         sess.data_port = 0
+
+    def _recycle_channel(self, sess: PortSession) -> None:
+        for attr in ("sock", "listen"):
+            s = getattr(sess, attr)
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+                setattr(sess, attr, None)
+        for attr in ("master_fd", "slave_fd"):
+            fd = getattr(sess, attr)
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                setattr(sess, attr, None)
+        sess.pts = ""
 
     def _teardown(self, pid: str, state: str, code: str, reason: str = "") -> None:
         # 记到 Supervisor 上：sess 被 pop 后多数情况不再放回，挂在 sess 上会丢。
@@ -764,18 +830,18 @@ class Supervisor:
         for pid, sess in self.sessions.items():
             spec = sess.spec
             physical = {
-                "baudrate": int(spec.get("baudrate") or 115200),
-                "bytesize": int(spec.get("bytesize") or 8),
+                "baudrate": _int_or(spec.get("baudrate"), 115200),
+                "bytesize": _int_or(spec.get("bytesize"), 8),
                 "parity": str(spec.get("parity") or "N").upper(),
-                "stopbits": int(spec.get("stopbits") or 1),
+                "stopbits": _int_or(spec.get("stopbits"), 1),
             }
             ports[pid] = {
                 # 旧字段：工作台仍在读，只追加不删
                 "id": pid,
                 "label": spec.get("label") or pid,
                 "windows_com": spec.get("windows_com") or "",
-                "tcp_port": int(spec.get("tcp_port") or 0),
-                "control_port": int(spec.get("control_port") or 0),
+                "tcp_port": _int_or(spec.get("tcp_port"), 0),
+                "control_port": _int_or(spec.get("control_port"), 0),
                 "control_connected": sess.state == "streaming",
                 "desired_baud": sess.desired_baud,
                 "control_last_error": "",
@@ -823,16 +889,16 @@ class Supervisor:
                 "tcp_port": int(spec.get("tcp_port") or 0),
                 "control_port": int(spec.get("control_port") or 0),
                 "control_connected": False,
-                "desired_baud": int(spec.get("baudrate") or 115200),
+                "desired_baud": _int_or(spec.get("baudrate"), 115200),
                 "control_last_error": "", "link": os.path.join(self._link_dir, pid),
                 "pts": "", "listening": False, "client_connected": False, "client_addr": "",
                 "connected_since": "", "rx_bytes": 0, "tx_bytes": 0, "dropped_bytes": 0,
                 "last_error": "" if spec.get("enabled") else "配置已禁用",
                 "physical": {
-                    "baudrate": int(spec.get("baudrate") or 115200),
-                    "bytesize": int(spec.get("bytesize") or 8),
+                    "baudrate": _int_or(spec.get("baudrate"), 115200),
+                    "bytesize": _int_or(spec.get("bytesize"), 8),
                     "parity": str(spec.get("parity") or "N").upper(),
-                    "stopbits": int(spec.get("stopbits") or 1),
+                    "stopbits": _int_or(spec.get("stopbits"), 1),
                 },
                 "state": "idle" if spec.get("enabled") else "idle",
                 "handle": "", "data_port": 0, "last_error_code": "",

@@ -64,6 +64,7 @@ def atomic_write_json(path: str, payload) -> None:
 _LOG_PATH = ""
 _LOG_MAX_BYTES = 5 * 1024 * 1024
 _LOG_HANDLE = None
+_LOG_OPENED_AT = ""
 
 
 def agent_log(msg: str) -> None:
@@ -72,9 +73,18 @@ def agent_log(msg: str) -> None:
     try:
         if not _LOG_PATH:
             return
-        if _LOG_HANDLE is None:
+        # _LOG_PATH 换了（新 SerialAgent 实例/新 run_dir）必须换文件句柄，
+        # 否则日志写进上一个实例的文件（2026-12-15 实测在测试里踩到）
+        if _LOG_HANDLE is None or _LOG_OPENED_AT != _LOG_PATH:
+            if _LOG_HANDLE is not None:
+                try:
+                    _LOG_HANDLE.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                globals()["_LOG_HANDLE"] = None
             os.makedirs(os.path.dirname(_LOG_PATH), exist_ok=True)
             globals()["_LOG_HANDLE"] = open(_LOG_PATH, "a", encoding="utf-8")
+            globals()["_LOG_OPENED_AT"] = _LOG_PATH
         elif os.path.exists(_LOG_PATH) and os.path.getsize(_LOG_PATH) >= _LOG_MAX_BYTES:
             _LOG_HANDLE.close()
             old = _LOG_PATH + ".1"
@@ -170,30 +180,68 @@ class Handle:
         self.last_error = ""
         self.last_stat_log = 0.0
         self.reopen_count = 0
+        self.revive_count = 0
+        #: 连续「自愈成功但泵随即又死、期间无任何流量」计数（盲测 2026-12-15）：
+        #: COM 在、设备永远读失败时，重开每次都成功、泵每次都秒死，
+        #: 无限 1 秒一次白复活——连续 5 次无流量就释放，交 supervisor 按契约重试
+        self.fruitless_revives = 0
+        self._last_rx_tx = (0, 0)
+        #: 泵线程自然退出（非人工 close）时置位，看门狗据此决定就地重开或释放
+        self.dead = False
+        #: 对端（WSL 数据连接）一侧已断：释放句柄，不尝试重开
+        self.tcp_dead = False
+        self.closed_intentionally = False
         self._opener = None
+        self._lister = None
+        self._release_cb = None
         self.io_lock = threading.Lock()  # 泵 I/O 与关开串口（baud/自检）互斥
 
     def set_opener(self, opener) -> None:
         self._opener = opener
+
+    def set_lister(self, lister) -> None:
+        self._lister = lister
+
+    def set_release_cb(self, release_cb) -> None:
+        self._release_cb = release_cb
 
     def start_pumps(self) -> None:
         self.threads = [
             threading.Thread(target=self._read_com, name="com->tcp-%s" % self.com, daemon=True),
             threading.Thread(target=self._write_com, name="tcp->com-%s" % self.com, daemon=True),
         ]
+        self._watchdog_thread = threading.Thread(
+            target=self._watchdog, name="watchdog-%s" % self.com, daemon=True)
         for th in self.threads:
             th.start()
+        self._watchdog_thread.start()
 
     def _read_com(self) -> None:
-        while not self.stop.is_set():
+        stop = self.stop  # 只碰自己这一代的 stop：换代重开后老泵随旧 Event 一起结束
+        # 连续「读失败→重开成功」计数放循环外：continue 不清零，≥2 升级交看门狗
+        reopen_streak = 0
+        while not stop.is_set():
             try:
                 with self.io_lock:
                     data = self.serial.read(4096)
             except Exception as exc:  # noqa: BLE001 串口拔了会抛各种
                 self.last_error = "读串口失败：%s" % exc
                 if self._reopen_serial():
+                    reopen_streak += 1
+                    if reopen_streak >= 2:
+                        # 盲测发现（2026-12-15）：重开成功但 read 仍立刻抛错时，
+                        # continue 形成无退避紧循环（实测 3 秒重开 38 万次）。
+                        # 交给看门狗按 1s 节奏重试，30s 救不回就释放。
+                        self.dead = True
+                        break
+                    time.sleep(0.05)
                     continue
+                reopen_streak = 0
+                # 就地重开失败（COM 大概率消失）：交给看门狗按退避重试，
+                # COM 回来就原地续命，回不来就释放句柄，让 WSL 侧按契约重开
+                self.dead = True
                 break
+            reopen_streak = 0
             if data:
                 self.rx_bytes += len(data)
                 self._log_stat()
@@ -201,20 +249,30 @@ class Handle:
                 self.sock.sendall(data)
             except OSError as exc:
                 self.last_error = "写 TCP 失败：%s" % exc
+                self.tcp_dead = True
+                self.dead = True
                 break
-        self.stop.set()
+        stop.set()
+
 
     def _write_com(self) -> None:
         self.sock.settimeout(0.5)
-        while not self.stop.is_set():
+        reopen_streak = 0
+        stop = self.stop  # 只碰自己这一代的 stop：换代重开后老泵随旧 Event 一起结束
+        while not stop.is_set():
             try:
                 data = self.sock.recv(4096)
             except socket.timeout:
                 continue
             except OSError as exc:
                 self.last_error = "读 TCP 失败：%s" % exc
+                self.tcp_dead = True
+                self.dead = True
                 break
             if not data:
+                self.last_error = "对端数据连接已关闭（EOF）"
+                self.tcp_dead = True
+                self.dead = True
                 break
             self.tx_bytes += len(data)
             self._log_stat()
@@ -227,10 +285,115 @@ class Handle:
                 agent_log("%s %s 写串口失败（tx=%d 已收 %dB）：%s；就地重开 COM 自检" %
                           (self.id, self.com, self.tx_bytes, self.rx_bytes, exc))
                 if self._reopen_serial():
+                    reopen_streak += 1
+                    if reopen_streak >= 2:
+                        self.dead = True
+                        break
+                    time.sleep(0.05)
                     continue
+                reopen_streak = 0
+                self.dead = True
                 break
-        self.stop.set()
+            reopen_streak = 0
+        stop.set()
 
+    def _watchdog(self) -> None:
+        """泵死了不装活：能就地重开就续命，COM 没了就释放句柄。
+
+        2026-12-15 缺口（0056 P4）：设备断电/复位/USB 重枚举后泵线程退出，
+        但 TCP 不断、句柄不放——WSL 侧看到的是「假活」，最长 300 s 才被
+        假活判据拆掉，期间只能手工 bridge/stop+start。
+        """
+        while not self.closed_intentionally:
+            if not self.dead:
+                time.sleep(0.5)
+                continue
+            self._revive_or_release()
+
+    def _revive_or_release(self) -> None:
+        self.dead = False  # 本轮由看门狗接管
+        if self.tcp_dead:
+            self._release("对端数据连接已断开")
+            return
+        deadline = time.time() + 30.0
+        absent_streak = 0
+        # 判据只看 closed_intentionally：泵退出本来就置 stop，别拿它挡自愈
+        while not self.closed_intentionally and time.time() < deadline:
+            if self._com_present():
+                absent_streak = 0
+                if self.closed_intentionally:
+                    return
+                if self._reopen_serial():
+                    if self.closed_intentionally:
+                        # 盲测发现（2026-12-15）：close() 与看门狗赛跑——close
+                        # 返回后不许复活泵，也不许把新开的 serial 留在门外
+                        try:
+                            self.serial.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return
+                    self._restart_pumps()
+                    self.revive_count += 1
+                    if (self.rx_bytes, self.tx_bytes) == self._last_rx_tx:
+                        self.fruitless_revives += 1
+                    else:
+                        self.fruitless_revives = 0
+                    self._last_rx_tx = (self.rx_bytes, self.tx_bytes)
+                    if self.fruitless_revives >= 5:
+                        self._release("连续 %d 次自愈后无任何流量，释放句柄交还重开"
+                                      % self.fruitless_revives)
+                        return
+                    agent_log("%s %s 看门狗自愈重开成功（第 %d 次，rx=%d tx=%d）" %
+                              (self.id, self.com, self.revive_count,
+                               self.rx_bytes, self.tx_bytes))
+                    return
+            else:
+                absent_streak += 1
+                if absent_streak >= 3:
+                    self._release("COM 已从系统消失（连续 %d 次查无）" % absent_streak)
+                    return
+            time.sleep(1.0)
+        if not self.closed_intentionally:
+            self._release("自愈 30 秒未成功，释放句柄交还重开")
+
+    def _com_present(self) -> bool:
+        try:
+            return any(item.get("com") == self.com for item in (self._lister or list)())
+        except Exception:  # noqa: BLE001 枚举失败不当作「口没了」
+            return True
+
+    def _restart_pumps(self) -> None:
+        if self.closed_intentionally:
+            return
+        # 上一轮泵退出时置了 stop，不清新泵一进循环就退（与 supervisor 重开同坑）
+        self.stop = threading.Event()
+        self.threads = [
+            threading.Thread(target=self._read_com, name="com->tcp-%s" % self.com, daemon=True),
+            threading.Thread(target=self._write_com, name="tcp->com-%s" % self.com, daemon=True),
+        ]
+        for th in self.threads:
+            th.start()
+
+    def _release(self, reason: str) -> None:
+        """句柄作废：关 TCP（WSL 转发线程当场感知）、从持有表移除、落账。"""
+        self.closed_intentionally = True
+        agent_log("%s %s 释放句柄：%s（rx=%d tx=%d reopen=%d revive=%d）" %
+                  (self.id, self.com, reason, self.rx_bytes, self.tx_bytes,
+                   self.reopen_count, self.revive_count))
+        if self._release_cb is not None:
+            try:
+                self._release_cb(self.id)
+            except Exception:  # noqa: BLE001
+                pass
+        self.stop.set()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        try:
+            self.serial.close()
+        except Exception:  # noqa: BLE001
+            pass
     def _log_stat(self) -> None:
         now = time.time()
         if now - self.last_stat_log >= 5.0:
@@ -257,11 +420,15 @@ class Handle:
                 return False
 
     def close(self) -> None:
+        self.closed_intentionally = True
         self.stop.set()
         for th in self.threads:
             if th is not threading.current_thread():
                 th.join(timeout=1.5)
         self.threads = []
+        if getattr(self, "_watchdog_thread", None) is not None and \
+                self._watchdog_thread is not threading.current_thread():
+            self._watchdog_thread.join(timeout=2.0)
         try:
             self.sock.close()
         except OSError:
@@ -275,7 +442,8 @@ class Handle:
         return {"handle": self.id, "com": self.com, "port_id": self.port_id,
                 "baudrate": self.params["baudrate"], "opened_at": self.opened_at,
                 "rx_bytes": self.rx_bytes, "tx_bytes": self.tx_bytes,
-                "dropped_bytes": self.dropped_bytes, "last_error": self.last_error}
+                "dropped_bytes": self.dropped_bytes, "last_error": self.last_error,
+                "revive_count": self.revive_count}
 
 
 class SerialAgent:
@@ -385,10 +553,16 @@ class SerialAgent:
                                  % (host, data_port, exc)) from None
             handle = Handle("h-" + uuid.uuid4().hex[:4], com, port_id, params, serial_obj, sock)
             handle.set_opener(self.opener)
+            handle.set_lister(self.lister)
+            handle.set_release_cb(self._release_handle)
             self.handles[handle.id] = handle
             handle.start_pumps()
         return {"contract_version": CONTRACT_VERSION, "handle": handle.id, "com": com,
                 "data_port": data_port, "data_host": "127.0.0.1"}
+
+    def _release_handle(self, handle_id: str) -> None:
+        with self._lock:
+            self.handles.pop(handle_id, None)
 
     def close(self, handle_id: str) -> dict:
         with self._lock:
@@ -402,6 +576,8 @@ class SerialAgent:
 
     def baud(self, handle_id: str, body: dict) -> dict:
         params = _norm_params(body)
+        failed_handle = None
+        failed_err = None
         with self._lock:
             handle = self.handles.get(handle_id)
             if handle is None:
@@ -417,30 +593,41 @@ class SerialAgent:
                 except Exception as exc:  # noqa: BLE001
                     code = _classify_open_error(exc)
                     self.handles.pop(handle_id, None)
-                    raise AgentError(code, "重开 %s 失败：%s" % (handle.com, exc)) from None
-                handle.params = dict(params)
-            handle.reopen_count += 1
-            agent_log("%s %s baud→%d 重开完成（改速第 %d 次）" %
-                      (handle.id, handle.com, params["baudrate"], handle.reopen_count))
+                    # 盲测发现（2026-12-15）：原实现把句柄从表里摘掉就抛错——
+                    # TCP 不断、泵还活着、COM 还在被读线程反复重开，block 也关不掉
+                    # 这个脱离持有表的句柄。收尾（关 TCP/停泵）挪到全局锁外做。
+                    failed_handle = handle
+                    failed_err = (code, exc)
+                else:
+                    handle.params = dict(params)
+            if failed_handle is None:
+                handle.reopen_count += 1
+                agent_log("%s %s baud→%d 重开完成（改速第 %d 次）" %
+                          (handle.id, handle.com, params["baudrate"], handle.reopen_count))
+        if failed_handle is not None:
+            failed_handle.close()
+            code, exc = failed_err
+            raise AgentError(code, "重开 %s 失败：%s" % (failed_handle.com, exc)) from None
         return {"contract_version": CONTRACT_VERSION, "handle": handle_id,
                 "com": handle.com, "baudrate": params["baudrate"]}
 
     def block(self, body: dict, by: str = "dashboard") -> dict:
         com = _norm_com(body.get("com"))
         reason = str(body.get("reason") or "")
-        closed = ""
+        victims = []
         with self._lock:
             # 契约红线：先落盘禁用，再关 COM
             self.blocked[com] = {"reason": reason, "blocked_at": now_iso(), "by": by}
             self._save_blocked()
-            for handle_id, handle in list(self.handles.items()):
-                if handle.com != com:
-                    continue
-                closed = handle_id
-                self.handles.pop(handle_id, None)
-                handle.close()
+            # 盲测发现（2026-12-15）：join 泵线程不能攥着全局锁——慢串口会把
+            # 其它口的 open/block 一起堵住约 1 秒。先摘表，锁外收尾（与 close 同构）。
+            victims = [h for h in list(self.handles.values()) if h.com == com]
+            for handle in victims:
+                self.handles.pop(handle.id, None)
+        for handle in victims:
+            handle.close()
         return {"contract_version": CONTRACT_VERSION, "com": com, "blocked": True,
-                "closed_handle": closed}
+                "closed_handle": victims[0].id if victims else ""}
 
     def unblock(self, body: dict) -> dict:
         com = _norm_com(body.get("com"))

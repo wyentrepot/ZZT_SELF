@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import socket
+import threading
 import time
 from pathlib import Path
 
@@ -70,7 +71,7 @@ class Opener:
         return obj
 
 
-def make_agent(tmp_path, coms=("COM12", "COM18"), opener=None):
+def make_agent(tmp_path, coms=("COM12", "COM18"), opener=None, lister=None):
     listen = socket.socket()
     listen.bind(("127.0.0.1", 0))
     listen.listen(1)
@@ -84,7 +85,7 @@ def make_agent(tmp_path, coms=("COM12", "COM18"), opener=None):
         return sock
 
     ag = agent_mod.SerialAgent(str(tmp_path), opener=opener or Opener(),
-                               lister=Lister(coms), connector=connector)
+                               lister=lister or Lister(coms), connector=connector)
     return ag, listen, port
 
 
@@ -303,3 +304,173 @@ def test_open_rejects_foreign_data_host(tmp_path):
     with pytest.raises(agent_mod.AgentError) as exc:
         ag.open({"com": "COM12", "data_port": port, "data_host": "10.0.0.5"})
     assert exc.value.code == "BAD_PARAMS"
+
+
+class _DyingSerial(FakeSerial):
+    """read 直接抛异常：模拟设备断电/USB 重枚举后句柄失效。"""
+
+    def read(self, size=1):
+        raise OSError("设备已拔出")
+
+
+class SequenceOpener:
+    """按次序返回串口对象或抛异常；用尽后重复最后一项。"""
+
+    def __init__(self, plan):
+        self.plan = list(plan)
+        self.calls = 0
+
+    def __call__(self, com, params):
+        item = self.plan[min(self.calls, len(self.plan) - 1)]
+        self.calls += 1
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+def test_pump_death_com_absent_releases_handle(tmp_path):
+    """泵死 + COM 查无 → 释放句柄、关 TCP，不再装活（0056 P4）。"""
+    opener = SequenceOpener([_DyingSerial({}), OSError("拔出"), OSError("拔出")])
+    ag, listen, port = make_agent(tmp_path, opener=opener)
+    body = {"com": "COM12", "baudrate": 115200, "bytesize": 8, "parity": "N",
+            "stopbits": 1, "data_port": port, "port_id": "usb-ec"}
+    handle = ag.open(body)["handle"]
+    conn, _ = listen.accept()
+    ag.lister.coms = []  # 设备拔出后系统里查无此 COM
+    gone = wait_for(lambda: handle not in ag.handles or None, timeout=8.0)
+    assert gone
+    eof = wait_for(lambda: conn.recv(4096) == b"" or None, timeout=3.0)
+    assert eof, "释放时必须关 TCP，让 WSL 转发线程当场感知"
+    log_text = (tmp_path / "agent.log").read_text(encoding="utf-8")
+    assert "释放句柄" in log_text and "COM 已从系统消失" in log_text
+
+
+def test_pump_death_com_returns_watchdog_revives(tmp_path):
+    """泵死时 COM 短暂消失又回来 → 看门狗原地重开，同一个句柄继续服务。"""
+    good = FakeSerial({})
+    opener = SequenceOpener([_DyingSerial({}), OSError("重枚举中"), good])
+    ag, listen, port = make_agent(tmp_path, opener=opener)
+    body = {"com": "COM12", "baudrate": 115200, "bytesize": 8, "parity": "N",
+            "stopbits": 1, "data_port": port, "port_id": "usb-ec"}
+    handle = ag.open(body)["handle"]
+    conn, _ = listen.accept()
+    revived = wait_for(lambda: ag.handles.get(handle) is not None
+                       and ag.handles[handle].revive_count >= 1 or None, timeout=8.0)
+    assert revived
+    conn.sendall(b"probe\r\n")
+    written = wait_for(lambda: bytes(good.written) or None, timeout=3.0)
+    assert written == b"probe\r\n"
+    assert handle in ag.handles
+    ag.close(handle)
+
+
+def test_tcp_peer_gone_releases_without_revive(tmp_path):
+    """对端数据连接关闭 → 直接释放，不浪费重开（COM 还在也不续）。"""
+    opener = SequenceOpener([FakeSerial({}), FakeSerial({})])
+    ag, listen, port = make_agent(tmp_path, opener=opener)
+    body = {"com": "COM12", "baudrate": 115200, "bytesize": 8, "parity": "N",
+            "stopbits": 1, "data_port": port, "port_id": "cco-main"}
+    handle = ag.open(body)["handle"]
+    conn, _ = listen.accept()
+    conn.close()  # WSL 侧先走
+    gone = wait_for(lambda: handle not in ag.handles or None, timeout=5.0)
+    assert gone
+    assert opener.calls == 1, "对端断开不该触发 COM 重开"
+    log_text = (tmp_path / "agent.log").read_text(encoding="utf-8")
+    assert "对端数据连接已断开" in log_text
+
+
+def test_intentional_close_does_not_revive(tmp_path):
+    opener = SequenceOpener([_DyingSerial({}), OSError("x")])
+    ag, listen, port = make_agent(tmp_path, opener=opener)
+    body = {"com": "COM12", "baudrate": 115200, "bytesize": 8, "parity": "N",
+            "stopbits": 1, "data_port": port, "port_id": "usb-ec"}
+    handle = ag.open(body)["handle"]
+    listen.accept()
+    calls_at_close = opener.calls  # 读泵的首开+就地重开尝试发生在 close 之前，属正常
+    ag.close(handle)
+    time.sleep(1.0)
+    assert ag.handles == {}
+    assert opener.calls == calls_at_close, "人工 close 后看门狗不许再重开"
+
+
+def test_read_fails_forever_releases_after_fruitless_revives(tmp_path):
+    """盲测回归（2026-12-15）：COM 在、设备读永远失败——不许紧循环也不许无限白复活。"""
+
+    class AlwaysDying:
+        def __init__(self, params):
+            self.params = params
+            self.written = bytearray()
+            self.closed = False
+
+        def read(self, size=1):
+            raise OSError("设备坏了")
+
+        def write(self, data):
+            self.written += data
+            return len(data)
+
+        def flush(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    opener = SequenceOpener([AlwaysDying({})])  # 用尽后永远返回最后一项
+    ag, listen, port = make_agent(tmp_path, opener=opener)
+    body = {"com": "COM12", "baudrate": 115200, "bytesize": 8, "parity": "N",
+            "stopbits": 1, "data_port": port, "port_id": "usb-ec"}
+    handle = ag.open(body)["handle"]
+    conn, _ = listen.accept()
+    gone = wait_for(lambda: handle not in ag.handles or None, timeout=15.0)
+    assert gone, "连续自愈无流量必须释放，不许无限 1s 一次白复活"
+    eof = wait_for(lambda: conn.recv(4096) == b"" or None, timeout=3.0)
+    assert eof
+    log_text = (tmp_path / "agent.log").read_text(encoding="utf-8")
+    assert "无任何流量" in log_text
+
+
+def test_baud_failure_cleans_up_handle(tmp_path):
+    """盲测回归（2026-12-15）：baud 重开失败必须收尾——关 TCP、停泵，不留脱管句柄。"""
+    opener = SequenceOpener([FakeSerial({}), PermissionError(13, "拒绝访问")])
+    ag, listen, port = make_agent(tmp_path, opener=opener)
+    body = {"com": "COM12", "baudrate": 115200, "bytesize": 8, "parity": "N",
+            "stopbits": 1, "data_port": port, "port_id": "cco-main"}
+    handle = ag.open(body)["handle"]
+    conn, _ = listen.accept()
+    with pytest.raises(agent_mod.AgentError) as exc:
+        ag.baud(handle, {"baudrate": 921600, "bytesize": 8, "parity": "N", "stopbits": 1})
+    assert exc.value.code == "COM_BUSY"
+    assert handle not in ag.handles
+    eof = wait_for(lambda: conn.recv(4096) == b"" or None, timeout=3.0)
+    assert eof, "改速失败后 TCP 必须关掉，让 WSL 秒级感知并重开"
+    assert opener.calls == 2, "收尾后不许再碰 COM"
+
+
+def test_close_during_slow_lister_leaves_no_zombie(tmp_path):
+    """盲测回归（2026-12-15）：close 与卡在枚举里的看门狗赛跑，不许复活泵。"""
+    gate = threading.Event()
+
+    class SlowLister:
+        def __call__(self):
+            gate.wait(timeout=5.0)
+            return [{"com": "COM12", "device": "x"}]
+
+    opener = SequenceOpener([FakeSerial({}), OSError("拔出"), FakeSerial({})])
+    ag, listen, port = make_agent(tmp_path, opener=opener, lister=SlowLister())
+    body = {"com": "COM12", "baudrate": 115200, "bytesize": 8, "parity": "N",
+            "stopbits": 1, "data_port": port, "port_id": "usb-ec"}
+    handle = ag.open(body)["handle"]
+    conn, _ = listen.accept()
+    handle_obj = ag.handles[handle]
+    calls_at_close = opener.calls
+    handle_obj.serial.close()  # 让读泵立刻死、看门狗走进 _com_present 卡在 gate
+    deadline = time.time() + 2.0
+    while not handle_obj.dead and time.time() < deadline:
+        time.sleep(0.02)
+    ag.close(handle)
+    gate.set()  # 放开看门狗
+    time.sleep(1.5)
+    assert opener.calls == calls_at_close, "close 之后再成功也不许重开 COM 复活泵"
+    assert ag.handles == {}
+    assert all(not t.is_alive() for t in handle_obj.threads)
