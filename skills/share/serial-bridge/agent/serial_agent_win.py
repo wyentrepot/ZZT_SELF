@@ -102,13 +102,17 @@ def _default_opener(com: str, params: dict):
     """默认用 pyserial 打开；测试里注入替身。"""
     import serial  # noqa: PLC0415 只在真正开串口时依赖
 
+    # 读等待 10ms（0056 P7，2026-12-15）：pyserial read 凑不满字节数会等到
+    # 超时才返回，等待值就是每笔往返的固定尾延迟——原 0.2s 让 XMODEM 每块
+    # 白等 0.2s（实测 3.4 KB/s）。10ms 级转发，代价只是读循环唤醒频率。
+    _READ_WAIT_S = 0.01
     return serial.Serial(
         port=com,
         baudrate=params["baudrate"],
         bytesize=params["bytesize"],
         parity=params["parity"],
         stopbits=params["stopbits"],
-        timeout=0.2,
+        timeout=_READ_WAIT_S,
         write_timeout=1.0,
     )
 
@@ -582,7 +586,7 @@ class SerialAgent:
             handle = self.handles.get(handle_id)
             if handle is None:
                 raise AgentError("HANDLE_INVALID", "handle 不存在：%s" % handle_id)
-            # 与泵线程互斥：拿 io_lock 再关开，旧读线程压在旧句柄上的 read 最多等一个超时周期
+            # 与泵线程互斥：拿 io_lock 再关开，旧读线程压在旧句柄上的 read 最多等一个读等待周期
             with handle.io_lock:
                 try:
                     handle.serial.close()
