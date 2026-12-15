@@ -171,6 +171,7 @@ class Handle:
         self.last_stat_log = 0.0
         self.reopen_count = 0
         self._opener = None
+        self.io_lock = threading.Lock()  # 泵 I/O 与关开串口（baud/自检）互斥
 
     def set_opener(self, opener) -> None:
         self._opener = opener
@@ -186,18 +187,16 @@ class Handle:
     def _read_com(self) -> None:
         while not self.stop.is_set():
             try:
-                data = self.serial.read(4096)
+                with self.io_lock:
+                    data = self.serial.read(4096)
             except Exception as exc:  # noqa: BLE001 串口拔了会抛各种
                 self.last_error = "读串口失败：%s" % exc
+                if self._reopen_serial():
+                    continue
                 break
-            if not data:
-                continue
-            self.rx_bytes += len(data)
-            now = time.time()
-            if now - self.last_stat_log >= 5.0:
-                self.last_stat_log = now
-                agent_log("%s %s stat rx=%d tx=%d reopen=%d" %
-                          (self.id, self.com, self.rx_bytes, self.tx_bytes, self.reopen_count))
+            if data:
+                self.rx_bytes += len(data)
+                self._log_stat()
             try:
                 self.sock.sendall(data)
             except OSError as exc:
@@ -218,9 +217,11 @@ class Handle:
             if not data:
                 break
             self.tx_bytes += len(data)
+            self._log_stat()
             try:
-                self.serial.write(data)
-                self.serial.flush()
+                with self.io_lock:
+                    self.serial.write(data)
+                    self.serial.flush()
             except Exception as exc:  # noqa: BLE001
                 self.last_error = "写串口失败：%s" % exc
                 agent_log("%s %s 写串口失败（tx=%d 已收 %dB）：%s；就地重开 COM 自检" %
@@ -230,22 +231,30 @@ class Handle:
                 break
         self.stop.set()
 
+    def _log_stat(self) -> None:
+        now = time.time()
+        if now - self.last_stat_log >= 5.0:
+            self.last_stat_log = now
+            agent_log("%s %s stat rx=%d tx=%d reopen=%d" %
+                      (self.id, self.com, self.rx_bytes, self.tx_bytes, self.reopen_count))
+
     def _reopen_serial(self) -> None:
         """写失败后的自检：同参数关开 COM（主机侧管线重置），不重枚举 USB 设备。"""
-        try:
-            self.serial.close()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            self.serial = (self._opener or _default_opener)(self.com, self.params)
-            self.reopen_count += 1
-            agent_log("%s %s COM 自检重开完成（第 %d 次）" %
-                      (self.id, self.com, self.reopen_count))
-            return True
-        except Exception as exc:  # noqa: BLE001 重开失败交由外层拆链重开
-            agent_log("%s %s COM 自检重开失败：%s" % (self.id, self.com, exc))
-            self.last_error = "COM 自检重开失败：%s" % exc
-            return False
+        with self.io_lock:
+            try:
+                self.serial.close()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self.serial = (self._opener or _default_opener)(self.com, self.params)
+                self.reopen_count += 1
+                agent_log("%s %s COM 自检重开完成（第 %d 次）" %
+                          (self.id, self.com, self.reopen_count))
+                return True
+            except Exception as exc:  # noqa: BLE001 重开失败交由外层拆链重开
+                agent_log("%s %s COM 自检重开失败：%s" % (self.id, self.com, exc))
+                self.last_error = "COM 自检重开失败：%s" % exc
+                return False
 
     def close(self) -> None:
         self.stop.set()
@@ -397,17 +406,22 @@ class SerialAgent:
             handle = self.handles.get(handle_id)
             if handle is None:
                 raise AgentError("HANDLE_INVALID", "handle 不存在：%s" % handle_id)
-            try:
-                handle.serial.close()
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                handle.serial = self.opener(handle.com, params)
-            except Exception as exc:  # noqa: BLE001
-                code = _classify_open_error(exc)
-                self.handles.pop(handle_id, None)
-                raise AgentError(code, "重开 %s 失败：%s" % (handle.com, exc)) from None
-            handle.params = dict(params)
+            # 与泵线程互斥：拿 io_lock 再关开，旧读线程压在旧句柄上的 read 最多等一个超时周期
+            with handle.io_lock:
+                try:
+                    handle.serial.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    handle.serial = self.opener(handle.com, params)
+                except Exception as exc:  # noqa: BLE001
+                    code = _classify_open_error(exc)
+                    self.handles.pop(handle_id, None)
+                    raise AgentError(code, "重开 %s 失败：%s" % (handle.com, exc)) from None
+                handle.params = dict(params)
+            handle.reopen_count += 1
+            agent_log("%s %s baud→%d 重开完成（改速第 %d 次）" %
+                      (handle.id, handle.com, params["baudrate"], handle.reopen_count))
         return {"contract_version": CONTRACT_VERSION, "handle": handle_id,
                 "com": handle.com, "baudrate": params["baudrate"]}
 
