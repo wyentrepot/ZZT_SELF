@@ -69,6 +69,7 @@ def iso_from_epoch(epoch: float) -> str:
 
 
 def log(tag: str, message: str, *, error: bool = False) -> None:
+    _log_rotate_if_needed()
     line = f"[{time.strftime('%H:%M:%S')}] [{tag}] {message}"
     try:
         if _LOG_HANDLE is not None:
@@ -78,6 +79,42 @@ def log(tag: str, message: str, *, error: bool = False) -> None:
             print(line, file=(sys.stderr if error else sys.stdout), flush=True)
     except Exception:
         pass
+
+
+_LOG_PATH: Path | None = None
+_LOG_MAX_BYTES = 5 * 1024 * 1024
+
+
+def _log_rotate_if_needed() -> None:
+    """Windows 后台跑（pythonw）时输出常被丢弃：文件超限轮转一次，保证日志持续可写。"""
+    if _LOG_HANDLE is None or _LOG_PATH is None:
+        return
+    try:
+        if _LOG_PATH.exists() and _LOG_PATH.stat().st_size >= _LOG_MAX_BYTES:
+            old = _LOG_PATH.with_suffix(_LOG_PATH.suffix + ".1")
+            _LOG_HANDLE.close()
+            if old.exists():
+                old.unlink()
+            _LOG_PATH.replace(old)
+            globals()["_LOG_HANDLE"] = open(_LOG_PATH, "a", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _stall_reopen_due(now: float, last_serial_rx: float, last_client_rx: float,
+                      last_reopen: float, stall_seconds: float) -> bool:
+    """下行有流量但 COM 迟迟无回读 → 判定需要重开 COM 自检。
+
+    只看「客户端在写」这一前提：空闲端口（无下行流量）永远不触发，
+    不打扰台架上其他安静的业务口。
+    """
+    if stall_seconds <= 0:
+        return False
+    if last_client_rx <= 0 or last_client_rx <= last_reopen:
+        return False
+    if last_serial_rx > last_reopen:
+        return False
+    return (now - last_serial_rx) >= stall_seconds
 
 
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -1141,6 +1178,13 @@ class PortLink:
         }
         self.last_message = ""
         self.last_log_at = 0.0
+        # 观测仪表：本条连接内 COM 读写字节数与最后活动时刻（用于死窗口定位与自检重开）。
+        self.stat = {"tx": 0, "tx_err": 0, "rx": 0, "rx_err": 0}
+        self.last_serial_rx = 0.0
+        self.last_client_rx = 0.0
+        self.last_reopen = 0.0
+        self.last_stat_log = 0.0
+        self.stall_reopen_seconds = float(spec.get("rx_stall_reopen_seconds", 60) or 0)
 
     def note(self, message: str, *, error: bool = False) -> None:
         now = time.time()
@@ -1176,6 +1220,11 @@ class PortLink:
 
     def _run_once(self) -> None:
         self.link_stop.clear()
+        now = time.time()
+        self.last_serial_rx = now
+        self.last_client_rx = now
+        self.last_reopen = now  # 连接起点即基线：自基线起无回读才可能触发自检
+        self.last_stat_log = now
         # 先连 WSL：WSL 端没起时不去占 COM，Windows 工具可以正常使用。
         self.sock = _connect_tcp(self.host, int(self.spec["tcp_port"]))
         self._open_serial()
@@ -1191,6 +1240,11 @@ class PortLink:
         control.start()
         try:
             while not self.stop_event.is_set() and not self.link_stop.is_set():
+                now = time.time()
+                if now - self.last_stat_log >= 5.0:
+                    self.last_stat_log = now
+                    self.note(f"stat tx={self.stat['tx']} rx={self.stat['rx']} "
+                              f"tx_err={self.stat['tx_err']} rx_err={self.stat['rx_err']}")
                 try:
                     data = self.sock.recv(4096)
                 except socket.timeout:
@@ -1201,13 +1255,27 @@ class PortLink:
                 if not data:
                     self.note("WSL 侧已断开")
                     break
+                self.stat["tx"] += len(data)
+                self.last_client_rx = now
+                if _stall_reopen_due(now, self.last_serial_rx, self.last_client_rx,
+                                     self.last_reopen, self.stall_reopen_seconds):
+                    self.last_reopen = now
+                    self.note(f"下行有流量但 COM 已 {now - self.last_serial_rx:.0f}s 无回读，"
+                              f"重开 COM 自检")
+                    self._reopen_serial()
+                    continue
                 with self.ser_lock:
                     ser = self.ser
                     if ser is None:
                         continue
                     try:
+                        write_started = time.time()
                         ser.write(data)
+                        write_elapsed = time.time() - write_started
+                        if write_elapsed >= 0.5:
+                            self.note(f"写 COM 耗时 {write_elapsed:.2f}s（{len(data)}B）", error=True)
                     except Exception as exc:  # noqa: BLE001 - 断链由外层重连
+                        self.stat["tx_err"] += 1
                         self.note(f"写 COM 失败：{exc}", error=True)
                         self.link_stop.set()
                         break
@@ -1228,6 +1296,7 @@ class PortLink:
                 except Exception as exc:  # noqa: BLE001 - 断链由外层重连
                     if not self.link_stop.is_set():
                         self.note(f"读 COM 失败：{exc}", error=True)
+                    self.stat["rx_err"] += 1
                     break
             if data and self.sock is not None:
                 try:
@@ -1235,7 +1304,36 @@ class PortLink:
                 except OSError as exc:
                     self.note(f"写 TCP 失败：{exc}", error=True)
                     break
+            if data:
+                self.stat["rx"] += len(data)
+                self.last_serial_rx = time.time()
         self.link_stop.set()
+
+    def _reopen_serial(self) -> None:
+        """同参数强制关开 COM：不重枚举 USB 设备，只重置主机侧管线（死窗口的自检动作）。"""
+        with self.ser_lock:
+            if self.ser is None:
+                return
+            try:
+                self.ser.close()
+            except Exception:
+                pass
+            self.ser = None
+            try:
+                self.ser = self.serial_mod.Serial(
+                    self.spec["windows_com"],
+                    baudrate=self.desired["baudrate"],
+                    bytesize=self.desired["bytesize"],
+                    parity=self.desired["parity"],
+                    stopbits=self.desired["stopbits"],
+                    timeout=0.1,
+                    write_timeout=2.0,
+                )
+                log(self.tag, f"COM 自检重开完成 baudrate={self.desired['baudrate']}")
+            except Exception as exc:
+                self.ser = None
+                self.link_stop.set()
+                log(self.tag, f"COM 自检重开失败（交外层重连）：{exc}", error=True)
 
     def _control_loop(self) -> None:
         while not self.stop_event.is_set() and not self.link_stop.is_set():
@@ -1428,12 +1526,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    global _LOG_HANDLE, _VERBOSE
+    global _LOG_HANDLE, _VERBOSE, _LOG_PATH
     args = build_parser().parse_args(argv)
     _VERBOSE = bool(args.verbose)
-    if getattr(args, "log", None):
-        path = Path(args.log).expanduser()
+    log_arg = getattr(args, "log", None)
+    if log_arg is None and args.side == "windows":
+        # Windows 侧后台（pythonw）默认把日志落到配置文件旁，不再进空设备。
+        cfg = Path(args.config) if args.config else default_config_path("windows")
+        log_arg = str(cfg.parent / "serial_bridge_windows.log")
+    if log_arg:
+        path = Path(log_arg).expanduser()
         path.parent.mkdir(parents=True, exist_ok=True)
+        _LOG_PATH = path
         _LOG_HANDLE = open(path, "a", encoding="utf-8")
 
     try:

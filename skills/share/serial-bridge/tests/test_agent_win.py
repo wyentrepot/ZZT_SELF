@@ -200,6 +200,51 @@ def test_baud_unknown_handle(tmp_path):
     assert exc.value.code == "HANDLE_INVALID"
 
 
+def test_write_failure_reopens_com_in_place(tmp_path):
+    """写串口失败 → 泵就地重开 COM 继续跑，而不是静默死半条通路。"""
+    class FlakyThenGood:
+        def __init__(self):
+            self.serials = []
+
+        def __call__(self, com, params):
+            n = len(self.serials)
+            if n == 0:
+                self.serials.append(_BrokenSerial())
+            else:
+                self.serials.append(FakeSerial(params))
+            return self.serials[-1]
+
+    class _BrokenSerial:
+        def read(self, size=1):
+            time.sleep(0.01)
+            return b""
+
+        def write(self, data):
+            raise OSError("模拟设备拒收")
+
+        def flush(self):
+            pass
+
+        def close(self):
+            pass
+
+    opener = FlakyThenGood()
+    ag, listen, port = make_agent(tmp_path, opener=opener)
+    body = {"com": "COM12", "baudrate": 115200, "bytesize": 8, "parity": "N",
+            "stopbits": 1, "data_port": port, "port_id": "usb-ec"}
+    handle = ag.open(body)["handle"]
+    conn, _ = listen.accept()
+    conn.sendall(b"probe1\r\n")  # 打在坏句柄上：丢帧（TCP 已消费），触发自检重开
+    reopened = wait_for(lambda: ag.handles[handle].reopen_count >= 1 or None)
+    assert reopened
+    conn.sendall(b"probe2\r\n")  # 重开后新帧走新句柄
+    ok = wait_for(lambda: bytes(opener.serials[1].written) or None)
+    handle_obj = ag.handles[handle]
+    assert handle_obj.reopen_count >= 1
+    assert ok == b"probe2\r\n"
+    ag.close(handle)
+
+
 def test_block_closes_handle_and_persists(tmp_path):
     ag, listen, port = make_agent(tmp_path)
     handle = ag.open({"com": "COM12", "data_port": port})["handle"]

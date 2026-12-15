@@ -116,6 +116,24 @@ def test_config_freshness_unknown_when_file_missing(tmp_path):
     assert "mtime" in state["config_sources"]["wsl_bridge"]["mtime_error"]
 
 
+def test_stall_reopen_due_requires_client_traffic_and_quiet_serial():
+    """看门狗只认「下行有流量但 COM 无回读」；空闲口与刚重开口不触发。"""
+    f = bridge._stall_reopen_due
+    # last_reopen 语义 = 连接起点/上次自检重开时刻；last_serial_rx 停在基线 = 此后无回读。
+    # 下行无流量（客户端没写过）：永不触发
+    assert f(1100.0, 1000.0, 999.0, 1000.0, 60) is False
+    # 有下行流量、自基线起 COM 无回读且已超阈值：触发
+    assert f(1100.0, 1000.0, 1099.0, 1000.0, 60) is True
+    # 重开时刻晚于最近下行流量（刚自检过、还没新流量）：不触发
+    assert f(1100.0, 1000.0, 1099.0, 1099.5, 60) is False
+    # 重开后 COM 恢复了回读：不触发
+    assert f(1100.0, 1095.0, 1099.0, 1000.0, 60) is False
+    # 静默时长未达阈值：不触发
+    assert f(1030.0, 1000.0, 1029.0, 1000.0, 60) is False
+    # stall 关闭（0）：永不触发
+    assert f(1100.0, 1000.0, 1099.0, 1000.0, 0) is False
+
+
 @pytest.mark.skipif(os.name == "nt", reason="WSL PTY pump is POSIX-only")
 def test_port_runtime_pumps_bytes_and_exposes_symlink(tmp_path):
     serial = pytest.importorskip("serial")

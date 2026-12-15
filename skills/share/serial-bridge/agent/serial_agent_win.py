@@ -61,6 +61,33 @@ def atomic_write_json(path: str, payload) -> None:
     os.replace(tmp, path)
 
 
+_LOG_PATH = ""
+_LOG_MAX_BYTES = 5 * 1024 * 1024
+_LOG_HANDLE = None
+
+
+def agent_log(msg: str) -> None:
+    """8766 进程内中继的专用日志：泵线程事件与计数都落文件，不再只有 last_error。"""
+    global _LOG_HANDLE
+    try:
+        if not _LOG_PATH:
+            return
+        if _LOG_HANDLE is None:
+            os.makedirs(os.path.dirname(_LOG_PATH), exist_ok=True)
+            globals()["_LOG_HANDLE"] = open(_LOG_PATH, "a", encoding="utf-8")
+        elif os.path.exists(_LOG_PATH) and os.path.getsize(_LOG_PATH) >= _LOG_MAX_BYTES:
+            _LOG_HANDLE.close()
+            old = _LOG_PATH + ".1"
+            if os.path.exists(old):
+                os.remove(old)
+            os.replace(_LOG_PATH, old)
+            globals()["_LOG_HANDLE"] = open(_LOG_PATH, "a", encoding="utf-8")
+        _LOG_HANDLE.write("[%s] %s\n" % (now_iso(), msg))
+        _LOG_HANDLE.flush()
+    except Exception:
+        pass
+
+
 def _default_opener(com: str, params: dict):
     """默认用 pyserial 打开；测试里注入替身。"""
     import serial  # noqa: PLC0415 只在真正开串口时依赖
@@ -141,6 +168,12 @@ class Handle:
         self.stop = threading.Event()
         self.threads: list[threading.Thread] = []
         self.last_error = ""
+        self.last_stat_log = 0.0
+        self.reopen_count = 0
+        self._opener = None
+
+    def set_opener(self, opener) -> None:
+        self._opener = opener
 
     def start_pumps(self) -> None:
         self.threads = [
@@ -160,6 +193,11 @@ class Handle:
             if not data:
                 continue
             self.rx_bytes += len(data)
+            now = time.time()
+            if now - self.last_stat_log >= 5.0:
+                self.last_stat_log = now
+                agent_log("%s %s stat rx=%d tx=%d reopen=%d" %
+                          (self.id, self.com, self.rx_bytes, self.tx_bytes, self.reopen_count))
             try:
                 self.sock.sendall(data)
             except OSError as exc:
@@ -185,8 +223,29 @@ class Handle:
                 self.serial.flush()
             except Exception as exc:  # noqa: BLE001
                 self.last_error = "写串口失败：%s" % exc
+                agent_log("%s %s 写串口失败（tx=%d 已收 %dB）：%s；就地重开 COM 自检" %
+                          (self.id, self.com, self.tx_bytes, self.rx_bytes, exc))
+                if self._reopen_serial():
+                    continue
                 break
         self.stop.set()
+
+    def _reopen_serial(self) -> None:
+        """写失败后的自检：同参数关开 COM（主机侧管线重置），不重枚举 USB 设备。"""
+        try:
+            self.serial.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.serial = (self._opener or _default_opener)(self.com, self.params)
+            self.reopen_count += 1
+            agent_log("%s %s COM 自检重开完成（第 %d 次）" %
+                      (self.id, self.com, self.reopen_count))
+            return True
+        except Exception as exc:  # noqa: BLE001 重开失败交由外层拆链重开
+            agent_log("%s %s COM 自检重开失败：%s" % (self.id, self.com, exc))
+            self.last_error = "COM 自检重开失败：%s" % exc
+            return False
 
     def close(self) -> None:
         self.stop.set()
@@ -213,6 +272,8 @@ class Handle:
 class SerialAgent:
     def __init__(self, run_dir: str, opener=None, lister=None, connector=None):
         self.run_dir = run_dir
+        global _LOG_PATH
+        _LOG_PATH = os.path.join(run_dir, "agent.log")
         self.blocked_path = os.path.join(run_dir, "blocked.json")
         self.opener = opener or _default_opener
         self.lister = lister or _default_lister
@@ -314,6 +375,7 @@ class SerialAgent:
                 raise AgentError("BAD_PARAMS", "连不上 WSL 数据口 %s:%s：%s"
                                  % (host, data_port, exc)) from None
             handle = Handle("h-" + uuid.uuid4().hex[:4], com, port_id, params, serial_obj, sock)
+            handle.set_opener(self.opener)
             self.handles[handle.id] = handle
             handle.start_pumps()
         return {"contract_version": CONTRACT_VERSION, "handle": handle.id, "com": com,
