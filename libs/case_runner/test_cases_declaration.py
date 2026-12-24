@@ -38,8 +38,14 @@
    （``stop_on_fail=false``：闸门类失败不挡后续观测类）。``meter_698_smoke`` 是
    ``kind=scenario`` 的重用例（复位 STA、600 秒级单列预算、整轮超时需放大），
    按 0044 §4.4 **不进任何方案**，登记进 ``UI_SINGLE_RUN_CASES``。gate 两条是
-   **否定式判据样板**：否认码 6E/6D 由步骤 ``expect`` 声明（``{"op":"eq",
-   "field":"否认码","value":"6E"}``），块只观测否认帧。
+    **否定式判据样板**：否认码 6E/6D 由步骤 ``expect`` 声明（``{"op":"eq",
+    "field":"否认码","value":"6E"}``），块只观测否认帧。
+12. **分层重构**（REQS-0059）：零碎用例升为**一等公民**（``archive_ready`` / ``nwk_onnet``
+    / ``meter_read_single`` / ``meter_read_single_698`` / ``meter_read_batch`` 可独立 run
+    出四态）；流程用例（``meter_daily`` 等五条）只写**引用零碎 + 内联绑表**——
+    ``plan`` 步骤 ``block``/``procedure`` 恰好二选一，引用步**禁 ``expect``**（判据
+    单一事实源）；前置边界（组网前必有档案下发、点抄前必有组网）用 ``requires_before``
+    声明，loader 逐引用点校验、违反即拒绝。
 """
 
 from __future__ import annotations
@@ -101,7 +107,12 @@ FIRST_BATCH_FACTS = frozenset(
 # REQS-0043 F2：meter_698_smoke 是 kind=scenario 的重用例（复位 STA、600 秒级单列
 # 预算、整轮超时需放大），按 0044 §4.4 场景不进回归方案——单跑入口，真机验收留 F3。
 UI_SINGLE_RUN_CASES = frozenset(
-    {"sta_reset", "archive_ready", "nwk_join", "archive_absent", "meter_698_smoke"}
+    # REQS-0059：四个零碎用例可独立 run 出四态，也供排障/真机抽样单跑；
+    # 流程用例引用它们，但零碎本身不进任何验收方案（进方案会同流程重复建档/组网）。
+    {
+        "sta_reset", "archive_ready", "nwk_join", "archive_absent", "meter_698_smoke",
+        "nwk_onnet", "meter_read_single", "meter_read_single_698", "meter_read_batch",
+    }
 )
 
 #: 拆案后的用例清单与方案映射（REQS-0042 v9 **D9-1 / D9-2** 定稿 + REQS-0043 F2 扩展）：
@@ -123,6 +134,11 @@ EXPECTED_CASES = frozenset(
         "gate_multi_frame_6e",
         "gate_concurrent_6d",
         "meter_698_smoke",
+        # REQS-0059 分层重构：零碎用例升一等公民（流程引用、判据单一事实源）
+        "nwk_onnet",
+        "meter_read_single",
+        "meter_read_single_698",
+        "meter_read_batch",
     }
 )
 
@@ -141,16 +157,14 @@ EXPECTED_SUITES = {
     ],
 }
 
-#: 抄表两条用例的块序列（D9-1 定稿；``meter_daily`` **不得**含 ``reset.sta``）
-# REQS-0044 §8.1 第1条：查档步（archive.query）为必备步 → 日常版 6 步 / 首次版 7 步
-DAILY_PLAN = [
-    "archive.add", "archive.query", "nwk.topology", "meter.addr_probe",
-    "meter.read_645", "meter.read_645",
-]
-FIRST_JOIN_PLAN = [
-    "reset.sta", "archive.add", "archive.query", "nwk.topology",
-    "meter.addr_probe", "meter.read_645", "meter.read_645",
-]
+#: 抄表两条流程用例的 plan 结构（REQS-0059 分层：引用零碎 + 内联绑表；
+#: D9-1 定稿的复位口径不变——``meter_daily`` **不得**含 ``reset.sta``）：
+#: ``*_BLOCKS`` 只列内联块步（按出现序），``*_REFS`` 只列引用步（按出现序）。
+#: 建档+查档已上收零碎①、组网判定上收零碎②、点抄判据上收零碎③。
+DAILY_BLOCKS = ["meter.addr_probe"]
+DAILY_REFS = ["archive_ready", "nwk_onnet", "meter_read_single", "meter_read_single"]
+FIRST_JOIN_BLOCKS = ["reset.sta", "meter.addr_probe"]
+FIRST_JOIN_REFS = ["archive_ready", "nwk_onnet", "meter_read_single", "meter_read_single"]
 
 #: 「参数化事实」四个（结论随入参变化，REQS-0042 D2-1 定稿）：
 #: ``archive.contains`` / ``sta.meter_addr_known`` 按表地址求值，
@@ -523,7 +537,7 @@ def test_cases_only_use_declared_fields() -> None:
     # description（2026-11-25 144 极简口径）：一句话描述，清单卡片展示层
     allowed = {
         "id", "title", "description", "steps", "needs", "blocks", "plan", "asserts",
-        "tags", "kind", "category", "protocols",
+        "tags", "kind", "category", "protocols", "requires_before",
     }
     for path in _json_files(loader.CASES_DIRNAME):
         extra = set(_read_json(path)) - allowed
@@ -567,13 +581,13 @@ def test_case_blocks_are_strings_not_inline_params() -> None:
 
 
 def test_meter_smoke_min_is_the_daily_mainline() -> None:
-    """``meter_smoke_min`` = ``bench_ready`` + ``meter_daily``：**不复位**的日常主线（5 步）。
+    """``meter_smoke_min`` = ``bench_ready`` + ``meter_daily``：**不复位**的日常主线。
 
     旧答案是 ``["bench_ready", "meter_read"]``（含复位 → 档案 → 组网 → 绑表 → 抄表）。
     真机实测（D9-1）：复位后链路恢复要十几分钟量级，而读取本身只要 2.3–2.6s ——
-    复位不能塞进日常回归，所以日常主线换成 ``meter_daily``（4 动作 5 步，不复位），
-    首次组网走 ``smoke_meter``（``meter_first_join``）。``bench_ready`` 的两个 fix 块负责
-    台架前置（simcon / simeter 会话 + 开表口），``archive.add`` 是 ``meter_daily`` 的 s1。
+    复位不能塞进日常回归，所以日常主线换成 ``meter_daily``，首次组网走
+    ``smoke_meter``（``meter_first_join``）。REQS-0059 后 ``meter_daily`` 的 plan 只写
+    「引用零碎①→② + 内联绑表 + 引用零碎③×2」，读步判据上收零碎③。
     """
     suites = {suite.id: suite for suite in loader.load_suites()}
     assert "meter_smoke_min" in suites, "缺少抄表最小冒烟方案 meter_smoke_min"
@@ -587,19 +601,32 @@ def test_meter_smoke_min_is_the_daily_mainline() -> None:
 
     cases = {case.id: case for case in loader.load_cases()}
     daily = cases["meter_daily"]
-    assert [step.block for step in daily.plan] == DAILY_PLAN
+    assert [step.block for step in daily.plan if step.block] == DAILY_BLOCKS, daily.plan
+    assert [step.procedure for step in daily.plan if step.procedure] == DAILY_REFS
+    dis = [
+        step.params.get("di")
+        for step in daily.plan
+        if step.procedure == "meter_read_single"
+    ]
+    assert dis == ["00010000", "02010100"], dis
+    for step in daily.plan:
+        if step.procedure:
+            assert not step.expect, (step.id, "引用步不得自带 expect（判据单一事实源）")
     assert "reset.sta" not in {step.block for step in daily.plan}, (
         "meter_daily 是日常主线，不得含 reset.sta（复位只属于 meter_first_join）"
     )
 
 
 def test_meter_cases_split_reset_guard() -> None:
-    """★ **拆案守卫**（REQS-0042 v9 D9-1）：日常不复位、首次组网必复位。
+    """★ **拆案守卫**（REQS-0042 v9 D9-1 + REQS-0059 分层）：日常不复位、首次组网必复位。
 
     直接读 ``data/cases/*.json`` **原文**断言（不经模型）：``meter_daily.json`` 里出现
     ``reset.sta`` 即违规（复位是物理副作用，且复位后链路要十几分钟才恢复）；
-    ``meter_first_join.json`` 里必须有 ``reset.sta``，且是 plan 的第一块（复位排在建档
-    与组网之前）。
+    ``meter_first_join.json`` 里必须有 ``reset.sta``，且是 plan 的第一步（复位排在建档
+    与组网之前）。REQS-0059 后流程 plan = 引用零碎 + 内联绑表：引用步不带 ``expect``
+    （判据单一事实源）；建档+查档上收零碎①（改钉零碎①的「建档后必须跟查档、
+    期望在档=true」）；等待预算：内联绑表写死在流程（daily 60s / 首次 180s），
+    组网 300s 写死零碎②、点抄 30s 写死零碎③。
     """
     daily_raw = _read_json(DATA_DIR / loader.CASES_DIRNAME / "meter_daily.json")
     join_raw = _read_json(DATA_DIR / loader.CASES_DIRNAME / "meter_first_join.json")
@@ -607,55 +634,52 @@ def test_meter_cases_split_reset_guard() -> None:
     assert "reset.sta" not in json.dumps(daily_raw, ensure_ascii=False), (
         "meter_daily.json 出现了 reset.sta：日常主线不复位（D9-1）"
     )
-    daily_blocks = [step["block"] for step in daily_raw["plan"]]
-    assert daily_blocks == DAILY_PLAN, daily_blocks
+    daily_blocks = [step["block"] for step in daily_raw["plan"] if step.get("block")]
+    assert daily_blocks == DAILY_BLOCKS, daily_blocks
+    daily_refs = [step["procedure"] for step in daily_raw["plan"] if step.get("procedure")]
+    assert daily_refs == DAILY_REFS, daily_refs
+    for step in daily_raw["plan"]:
+        if step.get("procedure"):
+            assert not step.get("expect"), (
+                step["id"], "引用步不得自带 expect（判据单一事实源）"
+            )
     assert daily_raw["needs"] == ["bench.simcon_online"], (
         "不复位就不该依赖 bench.sta_online：%s" % daily_raw["needs"]
     )
 
-    join_blocks = [step["block"] for step in join_raw["plan"]]
-    assert join_blocks == FIRST_JOIN_PLAN, join_blocks
-    assert join_blocks[0] == "reset.sta", (
+    join_blocks = [step["block"] for step in join_raw["plan"] if step.get("block")]
+    join_refs = [step["procedure"] for step in join_raw["plan"] if step.get("procedure")]
+    assert join_blocks == FIRST_JOIN_BLOCKS, join_blocks
+    assert join_refs == FIRST_JOIN_REFS, join_refs
+    assert join_raw["plan"][0]["block"] == "reset.sta", (
         "meter_first_join 必须复位，且复位是第一步（先复位再建档组网）"
     )
     assert set(join_raw["needs"]) == {"bench.sta_online", "bench.simcon_online"}, join_raw["needs"]
 
-    # 等待预算（REQS-0044 §8.1 第3条：**写死在 Procedure 里**，块默认只兜底）——
-    # 组网步也必须显式给（旧口径「组网用声明默认」已被 v2 拍板 #3 取代）；
-    # 读步预算沿用 0042 D8-3/D9-3 的真机实测口径（复位后链路恢复≈10 分钟）
-    expected_wait = {
-        "meter_daily": {"s1b": 0, "s2": 300, "s3": 60, "s4": 30, "s5": 30},
-        "meter_first_join": {"s2b": 0, "s3": 300, "s4": 180, "s5": 30, "s6": 30},
-    }
-    for raw, label in ((daily_raw, "meter_daily"), (join_raw, "meter_first_join")):
-        got = {s["id"]: (s.get("params") or {}).get("wait_s", 0) for s in raw["plan"]}
-        for step_id, want in expected_wait[label].items():
-            assert got.get(step_id) == want, (
-                "%s 的 %s 等待预算应为 %ss，实际 %r（0044 §8.1 第3条：预算写死在 Procedure）"
-                % (label, step_id, want, got.get(step_id))
-            )
-        for step_id, value in got.items():
-            if step_id not in expected_wait[label]:
-                assert value == 0, "%s 的 %s 不该写 wait_s（建档块非等待型）" % (label, step_id)
+    # 建档+查档上收零碎①（0044 §8.1 第1条）：建档之后必须跟查档，且期望「在档=true」
+    ready_raw = _read_json(DATA_DIR / loader.CASES_DIRNAME / "archive_ready.json")
+    ready_blocks = [s["block"] for s in ready_raw["plan"]]
+    assert ready_blocks == ["archive.add", "archive.query"], ready_blocks
+    assert any(
+        item.get("field") == "在档" and item.get("value") is True
+        for item in ready_raw["plan"][1].get("expect") or []
+    ), "零碎①的查档步应期望「在档=true」"
 
-    # 查档步（0044 §8.1 第1条）在两条用例里都是建档之后的必备步
-    for raw, add_id, query_id in (
-        (daily_raw, "s1", "s1b"),
-        (join_raw, "s2", "s2b"),
-    ):
-        blocks_of = {s["id"]: s["block"] for s in raw["plan"]}
-        assert blocks_of[add_id] == "archive.add" and blocks_of[query_id] == "archive.query", (
-            "查档步必备：建档步之后必须跟 archive.query（%s）" % label
-        )
-        expect_of = {s["id"]: s.get("expect") or [] for s in raw["plan"]}
-        assert any(
-            item.get("field") == "在档" and item.get("value") is True
-            for item in expect_of[query_id]
-        ), "%s 的查档步应期望「在档=true」" % label
+    # 等待预算（0044 §8.1 第3条）：内联绑表写死在流程；组网/点抄预算写死在零碎
+    assert {
+        s["id"]: s["params"].get("wait_s")
+        for s in daily_raw["plan"] if s.get("block") and s["params"].get("wait_s")
+    } == {"s3": 60}, "日常绑表预算 60s 写死在本流程"
+    assert {
+        s["id"]: s["params"].get("wait_s")
+        for s in join_raw["plan"] if s.get("block") and s["params"].get("wait_s")
+    } == {"s4": 180}, "首次组网绑表预算 180s 写死在本流程"
+    onnet_raw = _read_json(DATA_DIR / loader.CASES_DIRNAME / "nwk_onnet.json")
+    assert onnet_raw["plan"][0]["params"]["wait_s"] == 300, "组网预算 300s 写死零碎②"
 
-    # 两条用例的人读说明步数与 plan 步数一致（6 / 7 步）
-    assert len(daily_raw["steps"]) == len(daily_blocks) == 6
-    assert len(join_raw["steps"]) == len(join_blocks) == 7
+    # 两条流程的人读说明步数与 plan 步数一致（5 / 6 步）
+    assert len(daily_raw["steps"]) == len(daily_raw["plan"]) == 5
+    assert len(join_raw["steps"]) == len(join_raw["plan"]) == 6
 
 
 def test_sampling_blocks_have_no_case_entry_gap_is_recorded() -> None:
@@ -682,22 +706,30 @@ def test_sampling_blocks_have_no_case_entry_gap_is_recorded() -> None:
 
 
 def test_read_steps_pin_expect_timeout_in_both_meter_cases() -> None:
-    """抄表两条用例的三个读步都显式钉 ``expect_timeout``：等待预算可控（REQS D5-2）。"""
+    """内联绑表步显式钉 ``expect_timeout``=15；点抄判据/预算上收零碎③（REQS-0059）。
+
+    流程内联的绑表步保留显式 15s 单次上限（等待预算按流程节奏写死在流程）；
+    点抄的判据与预算不再在流程里各写一份，改钉在零碎③一处（30s/项）。
+    """
     cases = {case.id: case for case in loader.load_cases()}
-    for case_id, read_ids, plain_ids in (
-        ("meter_daily", ("s3", "s4", "s5"), ("s1", "s2")),
-        ("meter_first_join", ("s4", "s5", "s6"), ("s1", "s2", "s3")),
+    for case_id, bind_id, plain_ids in (
+        ("meter_daily", "s3", ("s_ref1", "s_ref2", "s_ref3", "s_ref4")),
+        ("meter_first_join", "s4", ("s1", "s_ref1", "s_ref2", "s_ref3", "s_ref4")),
     ):
         steps = {step.id: step for step in cases[case_id].plan}
-        for step_id in read_ids:
-            assert steps[step_id].params.get("expect_timeout") == 15, (
-                f"{case_id} 的 {step_id} 必须显式钉 expect_timeout=15（实测单数据项往返 "
-                "2.3–2.6s 的 6 倍余量；显式值下块不再查 03H-F7，避免按 t+5s 空等 95s）"
-            )
+        assert steps[bind_id].params.get("expect_timeout") == 15, (
+            f"{case_id} 的 {bind_id} 必须显式钉 expect_timeout=15（实测单数据项往返 "
+            "2.3–2.6s 的 6 倍余量；显式值下块不再查 03H-F7，避免按 t+5s 空等 95s）"
+        )
         for step_id in plain_ids:
             assert "expect_timeout" not in steps[step_id].params, (
-                f"{case_id} 的 {step_id} 保持块声明默认（组网 300s 不压）"
+                f"{case_id} 的 {step_id} 不该写 expect_timeout（预算/判据归零碎或块默认）"
             )
+    # 零碎③：单次上限 15s、预算 30s，判据五件套只写在零碎一处
+    frag = cases["meter_read_single"]
+    assert len(frag.plan) == 1
+    assert frag.plan[0].params.get("expect_timeout") == 15
+    assert frag.plan[0].params.get("wait_s") == 30
 
 
 def test_cases_and_suites_use_no_search_meter_or_route_restart() -> None:
@@ -787,7 +819,7 @@ def test_expand_cases_carry_kind_category_protocols() -> None:
         ("meter_batch_single", "regression", "抄表"),
         ("gate_multi_frame_6e", "regression", "协议一致性"),
         ("gate_concurrent_6d", "regression", "协议一致性"),
-        ("meter_698_smoke", "scenario", "抄表"),
+        ("meter_698_smoke", "scenario", "协议切换"),
     ):
         case = _expand_cases()[case_id]
         assert case.kind == kind, (case_id, case.kind)
@@ -800,45 +832,35 @@ def test_expand_cases_carry_kind_category_protocols() -> None:
 
 
 def test_meter_di_multi_item_declaration() -> None:
-    """多 DI 逐项采集：事实链（建档→查档→组网→绑表）+ 5 个 DI 读步，各带判据与预算。
+    """多 DI 逐项采集：流程 = 引用零碎①→② + 内联绑表 + 零碎③×5（每项一次引用）。
 
-    事实链是硬约束（0044 AC-5）：``meter.read_645`` 需要 ``sta.addr_obtained``
-    （绑表步运行期回写）、``meter.addr_probe`` 需要 ``nwk.joined``（组网步回写）——
-    只有读步的用例真机会整条 blocked，所以前序链必须自含在用例里；
-    ``bench_ready`` 类台架步（fix.*）不进用例（方案层前置）。
+    REQS-0059：事实链（建档→组网→绑表→抄读）改由 ``requires_before`` 前置边界 +
+    引用顺序表达；判据单一事实源，本测试只钉 DI 清单、引用次数与内联绑表预算。
     """
     case = _expand_cases()["meter_di_multi_item"]
-    blocks = [step.block for step in case.plan]
-    assert blocks == (
-        ["archive.add", "archive.query", "nwk.topology", "meter.addr_probe"]
-        + ["meter.read_645"] * 5
-    ), blocks
-    dis = [step.params.get("di") for step in case.plan if step.block == "meter.read_645"]
+    blocks = [step.block for step in case.plan if step.block]
+    assert blocks == ["meter.addr_probe"], blocks
+    refs = [step.procedure for step in case.plan if step.procedure]
+    assert refs == ["archive_ready", "nwk_onnet"] + ["meter_read_single"] * 5, refs
+    dis = [
+        step.params.get("di")
+        for step in case.plan
+        if step.procedure == "meter_read_single"
+    ]
     assert dis == list(EXPAND_DI_LIST), dis
     for step in case.plan:
-        if step.block == "meter.read_645":
-            # 等待预算显式（0044 §8.1 第3条）：单次上限 15s（0042 D8 第3条实测余量）、预算 30s
-            assert step.params.get("expect_timeout") == 15, (step.id, step.params)
-            assert step.params.get("wait_s") == 30, (step.id, step.params)
-            fields = {
-                (item["op"], item.get("field"), item.get("value")) for item in step.expect
-            }
-            assert ("eq", "CS合法", True) in fields, (step.id, fields)
-            assert ("eq", "异常应答", False) in fields, (step.id, fields)
-            assert ("eq", "DI回显", True) in fields, (step.id, fields)
-            assert ("has_value", "数值", None) in fields, (step.id, fields)
-        elif step.block == "nwk.topology":
-            assert step.params.get("wait_s") == 300, "组网预算 300s 写死（0044 §8.1 第3条）"
-        elif step.block == "meter.addr_probe":
-            assert step.params.get("expect_timeout") == 15
-            assert step.params.get("wait_s") == 60
-    assert len(case.steps) == len(case.plan) == 9, (
-        "人读步骤数与 plan 步数一致（4 前置 + 5 读步）"
+        if step.procedure:
+            assert not step.expect, (step.id, "引用步不得自带 expect（判据继承零碎③）")
+    bind = next(step for step in case.plan if step.block == "meter.addr_probe")
+    assert bind.params.get("expect_timeout") == 15
+    assert bind.params.get("wait_s") == 60
+    assert len(case.steps) == 4 and len(case.plan) == 8, (
+        "人读步骤（4 段说明）与 plan 步数（8 步：2 引用 + 1 绑表 + 5 逐项引用）各自一致"
     )
 
 
 def test_meter_batch_single_declaration() -> None:
-    """并发抄表单表变体：单步 ``meter.batch_read``（mode=batch、协议类型 2）。
+    """并发抄表流程：引用零碎① → 引用③并发变体；并发判据单一事实源在零碎。
 
     - 期望 = 成功回装计数 ≥1 且无意外否认（否认明细/否认码列表/行明细进观测备查）；
     - ``expect_timeout`` **不给** = 任务按 expect_rules 并抄档 99s 下发（60s/90s/99s
@@ -846,8 +868,16 @@ def test_meter_batch_single_declaration() -> None:
     - 等待预算 130s 写死（99s 业务超时 + 30s 收尾轮询余量，0044 §8.1 第3条）。
     """
     case = _expand_cases()["meter_batch_single"]
-    assert [step.block for step in case.plan] == ["meter.batch_read"]
-    step = case.plan[0]
+    refs = [step.procedure for step in case.plan if step.procedure]
+    assert refs == ["archive_ready", "meter_read_batch"], refs
+    assert not [step.block for step in case.plan if step.block], "本流程无内联块步"
+    for step in case.plan:
+        assert not step.expect, (step.id, "引用步不得自带 expect（判据单一事实源）")
+    assert len(case.steps) == len(case.plan) == 2
+    # 并发判据上收零碎 meter_read_batch（REQS-0059 判据单一事实源）
+    frag = _expand_cases()["meter_read_batch"]
+    assert [step.block for step in frag.plan] == ["meter.batch_read"]
+    step = frag.plan[0]
     assert step.params.get("mode") == "batch", step.params
     assert step.params.get("protocol_type") == 2, step.params
     assert "expect_timeout" not in step.params, (
@@ -861,7 +891,6 @@ def test_meter_batch_single_declaration() -> None:
     assert "否认明细" in (step.note or "") and "观测" in (step.note or ""), (
         "note 要写明否认明细/否认码列表进观测备查（F0-2 单表变体判据）"
     )
-    assert len(case.steps) == len(case.plan) == 1
 
 
 def test_gate_negative_expect_declarations() -> None:
@@ -889,80 +918,132 @@ def test_gate_negative_expect_declarations() -> None:
 
 
 def test_meter_698_smoke_scenario_declaration() -> None:
-    """698 协议切换冒烟：kind=scenario、台架切 698 先行、复位、protocol=3 重建档、
-    档案协议核验、组网预算 900s、绑表/抄读预算单列。
+    """698 协议切换冒烟：kind=scenario、台架切 698 先行、复位、清参、
+    引用零碎①（698 态建档）、档案协议核验、引用零碎②（组网预算 900s）、
+    内联绑表（600s）、引用零碎③（698 版）。
 
     - 步骤序（用户拍板口径 + CASE-BACKLOG §G-6 三方一致）：台架切 698（s0）→
-      复位 STA → 参数初始化 → 重建档案（698）→ 查档 → 档案协议核验（D13~D11）→
-      组网 → 绑表 → 698 抄读（OAD 冒烟项）；
-    - 等待预算单列：STA 复位后链路恢复 ≈10 分钟量级 → 绑表/抄读各 600s 写死；
-      组网 900s（§G-1 H1：run 20261124_192633 实测 ≈11 分钟入网，原 300s =
-      预算型假 FAIL，900s ≈1.5 倍余量）；重用例口径（整轮超时需放大）写进步骤文本；
+      复位 STA → 参数初始化 → 引用零碎①（引用参数 protocol=3 按 698 建档）→
+      档案协议核验（s3c）→ 引用零碎②（引用参数 wait_s=900 覆盖组网预算）→
+      绑表 → 引用零碎③（698）；
+    - 等待预算单列：STA 复位后链路恢复 ≈10 分钟量级 → 绑表 600s 写死在本流程；
+      组网 900s（§G-1 H1：run 20261124_192633 实测 ≈11 分钟入网，900s ≈1.5 倍余量）
+      由引用参数覆盖零碎②默认；698 抄读 600s 写死零碎③；
+      重用例口径（整轮超时需放大）写进步骤文本与标题；
     - 场景不进回归方案（0044 §4.4）→ 不进任何 suite，登记 UI_SINGLE_RUN_CASES。
     """
     case = _expand_cases()["meter_698_smoke"]
     assert case.kind == "scenario", case.kind
     assert case.protocols == ["1376.2", "698.45"], case.protocols
-    blocks = [step.block for step in case.plan]
+    blocks = [step.block for step in case.plan if step.block]
     assert blocks == [
         "bench.simeter_protocol",
         "reset.sta",
         "param.init_01h_f2",
-        "archive.add",
         "archive.query",
-        "archive.query",
-        "nwk.topology",
         "meter.addr_probe",
-        "meter.read_698",
     ], blocks
-    assert blocks[0] == "bench.simeter_protocol", (
-        "三方一致先切 simeter 协议模式（§G-6 s0），台架态就位后 STA 复位重探表口"
+    ref_steps = {step.id: step for step in case.plan if step.procedure}
+    assert [step.procedure for step in ref_steps.values()] == [
+        "archive_ready", "nwk_onnet", "meter_read_single_698",
+    ]
+    for step in ref_steps.values():
+        assert not step.expect, (step.id, "引用步不得自带 expect（判据单一事实源）")
+    # 引用参数：698 态建档（protocol=3）+ 组网预算 900s（覆盖零碎②默认 300s）
+    assert ref_steps["s_ref1"].params.get("protocol") == 3, (
+        "重建档案按 698 协议（protocol=3，CASE-BACKLOG §F0-6）"
     )
-    assert blocks[1] == "reset.sta", "645↔698 切换必须复位 STA（用户拍板）"
-    add = case.plan[blocks.index("archive.add")]
-    assert add.params.get("protocol") == 3, "重建档案按 698 协议（protocol=3，CASE-BACKLOG §F0-6）"
-    init = case.plan[blocks.index("param.init_01h_f2")]
-    assert {"op": "eq", "field": "应答AFNFn", "value": "00H-F1"} in init.expect
+    assert ref_steps["s_ref2"].params.get("wait_s") == 900, (
+        "组网预算 900s 用引用参数覆盖（§G-1 H1 实测 ≈11 分钟入网）"
+    )
     # 台架切 698 步（s0）：判据归步骤期望（协议模式==3），kind=setup 不进产品通过率
     first = case.plan[0]
+    assert first.block == "bench.simeter_protocol"
     assert first.params.get("protocol") == 3, first.params
     assert {"op": "eq", "field": "协议模式", "value": 3} in first.expect, first.expect
-    # 档案协议核验步（s3c，第二个 archive.query）：在档协议类型=3（10H-F2 D13~D11）
-    verify = case.plan[5]
+    # 初始化确认（s2）与档案协议核验步（s3c：在档协议类型=3，10H-F2 D13~D11）
+    plan_by_id = {step.id: step for step in case.plan}
+    assert {"op": "eq", "field": "应答AFNFn", "value": "00H-F1"} in plan_by_id["s2"].expect
+    verify = plan_by_id["s3c"]
     assert verify.block == "archive.query"
     assert {"op": "eq", "field": "在档协议类型", "value": 3} in verify.expect, verify.expect
-    budgets = {
-        step.block: step.params.get("wait_s") for step in case.plan if step.params.get("wait_s")
+    # 预算单列：内联绑表 600s 写死在流程；698 抄读 600s 写死零碎③
+    inline_wait = {
+        step.id: step.params.get("wait_s")
+        for step in case.plan if step.block and step.params.get("wait_s")
     }
-    assert budgets == {
-        "nwk.topology": 900,
-        "meter.addr_probe": 600,
-        "meter.read_698": 600,
-    }, budgets
-    read = case.plan[blocks.index("meter.read_698")]
-    assert read.params.get("oad") == "20000201", read.params
-    fields = {(item["op"], item.get("field"), item.get("value")) for item in read.expect}
-    assert ("eq", "帧格式合法", True) in fields, fields
-    assert ("eq", "OAD回显", True) in fields, fields
-    assert ("has_value", "数值", None) in fields, fields
-    # 重用例口径与预算单列要写在人读步骤里（case 无 notes 字段，靠 title/steps 承载）
+    assert inline_wait == {"s5": 600}, inline_wait
+    frag698 = _expand_cases()["meter_read_single_698"].plan[0]
+    assert frag698.params.get("wait_s") == 600
+    # 重用例口径与预算单列写在人读步骤里（标题保留「重用例，日常回归不进」）
     assert "重用例" in case.title and "日常回归不进" in case.title, case.title
     assert "重用例" in case.steps[1].do and "2400" in case.steps[1].do, (
-        "复位步要写明整轮超时需放大（建议 2400 秒档，含组网 900s 后静态最坏 ≈2150s）"
-        "与「重用例，日常回归不进」"
+        "复位步要写明整轮超时需放大（建议 2400 秒档）与「重用例，日常回归不进」"
     )
-    assert "900" in case.steps[6].do and "11 分钟" in case.steps[6].do, (
+    assert "900" in case.steps[5].do and "11 分钟" in case.steps[5].do, (
         "组网步要写明 900 秒预算与 §G H1 实测 ≈11 分钟入网证据（run 20261124_192633）"
     )
-    assert "600" in case.steps[7].do and "≈10 分钟" in case.steps[7].do, (
+    assert "600" in case.steps[6].do and "≈10 分钟" in case.steps[6].do, (
         "绑表步要写明 600 秒预算与 ≈10 分钟恢复量级（单列）"
     )
-    assert "600" in case.steps[8].do, "抄读步要写明 600 秒预算"
     for suite in loader.load_suites():
         assert "meter_698_smoke" not in suite.case_ids, (
             f"方案 {suite.id!r} 不得引用 meter_698_smoke：scenario 不进回归方案（0044 §4.4）"
         )
     assert "meter_698_smoke" in UI_SINGLE_RUN_CASES
+
+
+def test_fragment_declarations_carry_single_source_judgement() -> None:
+    """REQS-0059 零碎用例声明形状：前置边界（``requires_before``）+ 判据/预算钉死在零碎内。
+
+    - 前置边界即用户拍板口径：「组网一定要在档案下发后面才行」——组网/点抄零碎
+      各自声明必须发生在什么之后，loader 逐引用点位置敏感校验；
+    - 判据单一事实源：点抄五件套判据只在零碎③一处，流程引用即继承。
+    """
+    cases = {case.id: case for case in loader.load_cases()}
+    assert cases["nwk_onnet"].requires_before == ["archive_ready"]
+    assert cases["meter_read_single"].requires_before == ["nwk_onnet"]
+    assert cases["meter_read_single_698"].requires_before == ["nwk_onnet"]
+    assert cases["meter_read_batch"].requires_before == ["archive_ready"]
+
+    # 零碎②：纯组网判定（不含建档），预算 300s 写死，判据按在网从节点数
+    onnet = cases["nwk_onnet"]
+    assert [step.block for step in onnet.plan] == ["nwk.topology"]
+    assert onnet.plan[0].params.get("wait_s") == 300
+    assert {"op": "ge_field", "field": "在网从节点数", "value": "门槛"} in onnet.plan[0].expect
+
+    # 零碎③：点抄判据五件套 + 默认抄读项 00010000 + 单次上限/预算显式
+    single = cases["meter_read_single"]
+    assert [step.block for step in single.plan] == ["meter.read_645"]
+    fields = {
+        (item["op"], item.get("field"), item.get("value"))
+        for item in single.plan[0].expect
+    }
+    assert fields == {
+        ("complete", None, None),
+        ("eq", "CS合法", True),
+        ("eq", "异常应答", False),
+        ("eq", "DI回显", True),
+        ("has_value", "数值", None),
+    }, fields
+    assert single.plan[0].params.get("di") == "00010000"
+
+    # 零碎③（698）：OAD 默认 20000201、预算 600s、判据 HCS/FCS + GET + OAD 回显
+    single698 = cases["meter_read_single_698"]
+    assert [step.block for step in single698.plan] == ["meter.read_698"]
+    assert single698.plan[0].params.get("oad") == "20000201"
+    assert single698.plan[0].params.get("wait_s") == 600
+    fields698 = {
+        (item["op"], item.get("field"), item.get("value"))
+        for item in single698.plan[0].expect
+    }
+    assert ("eq", "帧格式合法", True) in fields698, fields698
+    assert ("eq", "OAD回显", True) in fields698, fields698
+    assert ("has_value", "数值", None) in fields698, fields698
+
+    # 零碎③（并发）：抄读项 A 相电压（02010100）为默认引用参数
+    batch = cases["meter_read_batch"]
+    assert batch.plan[0].params.get("di") == "02010100"
 
 
 def test_meter_expand_smoke_suite_declaration() -> None:

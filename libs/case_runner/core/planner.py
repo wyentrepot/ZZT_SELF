@@ -272,6 +272,9 @@ class PlannedBlock:
     - ``step_id``：步骤 id（用例内唯一）。老用例（只有 ``blocks[]``）自动展开时**等于**块 id，
       因此 0041 的结果结构在这里逐字兼容；
     - ``block_id``：块 id（**允许重复**——同一个块可以被实例化多次）；
+      引用用例的步骤（``procedure``，REQS-0059）这里为空串；
+    - ``procedure_id``：引用的零碎用例 id（非空 = 本步是「用例引用用例」，
+      执行器整条跑被引用用例、取它的四态 verdict 当本步块态）；块步骤恒为空串；
     - ``params``：该步声明的参数（``StepSpec.params``，执行期再叠加 run 级 ``--params``）；
     - ``on_fail``：该步**显式**声明的失败策略；``None`` = 没声明、继承 run/方案级
       ``stop_on_fail``（不能在这里补 ``"stop"``，否则老用例行为就变了）；
@@ -290,6 +293,8 @@ class PlannedBlock:
     params: dict[str, Any] = field(default_factory=dict)
     on_fail: str | None = None
     expect: list[dict[str, Any]] = field(default_factory=list)
+    #: 引用的零碎用例 id（REQS-0059）：非空 = 本步是「用例引用用例」
+    procedure_id: str = ""
 
     def resolved_on_fail(self, run_default: bool = True) -> str:
         """本步实际生效的失败策略：显式声明优先，否则取 run 级 ``stop_on_fail``。"""
@@ -316,6 +321,9 @@ class PlannedBlock:
             "params": dict(self.params),
             "on_fail": self.on_fail,
         }
+        if self.procedure_id:
+            # 只在引用用例的步骤上多这个键：老用例的 plan 快照保持逐字不变
+            dumped["procedure_id"] = self.procedure_id
         if self.expect:
             # 只在声明了期望时才多这个键：老用例（``blocks[]`` 展开、没有 expect）的
             # plan 快照保持**逐字不变**（test_planner 有一条字节兼容守门），
@@ -349,6 +357,7 @@ def plan(
     facts_ctx: "FactsContext | None" = None,
     *,
     block_specs: Mapping[str, BlockSpec] | None = None,
+    case_specs: Mapping[str, CaseSpec] | None = None,
 ) -> list[PlannedBlock]:
     """把一个用例规划成有序的**步骤**清单（REQS-0042 D3-1 起按 ``plan`` 展开）。
 
@@ -357,9 +366,14 @@ def plan(
     - 用例级 ``needs`` 未满足 → 全部步骤不可执行（原因点名事实）
     - 块级 ``needs``（取自 ``block_specs``）未满足 → 该步骤及其下游不可执行
     - 前序块 ``provides`` 的事实记为 ``deferred``：不提前探测，交给执行器运行时复核
+    - 前序**引用步骤**（``procedure``，REQS-0059）按被引用零碎展开后的全部
+      ``provides`` 同样记入 ``deferred``：组网/绑表这类块现在挂在零碎内部，流程层
+      的后续内联步（如绑表）依赖零碎运行期回写的链式事实（``nwk.joined`` /
+      ``sta.addr_obtained``）——规划期不探测，交给运行时复核
     """
     ctx = facts_ctx if isinstance(facts_ctx, FactsContext) else FactsContext()
     specs = dict(block_specs or {})
+    cases = dict(case_specs or {})
 
     case_facts = ctx.resolve(case.needs) if case.needs else {}
     unmet_case = {fid: fv for fid, fv in case_facts.items() if not fv.satisfied}
@@ -414,13 +428,47 @@ def plan(
                 # 期望原样带上（声明式清单）：规划层没有观测，**不**在这里判，
                 # 由执行器按"块给了观测 + 本步声明了期望"决定走不走求值器
                 expect=normalize_expects(step.expect),
+                # 引用用例的步骤（REQS-0059）：块为空、判据在被引用用例里，
+                # 事实门禁由被引用用例自己的 needs 在子执行里复核（同一份事实缓存）
+                procedure_id=step.procedure,
             )
         )
 
         if spec is not None and spec.provides:
             provided_so_far.update(spec.provides)
+        elif step.procedure and step.procedure in cases:
+            # 引用步：被引用零碎（含嵌套引用）内部全部块步的 provides 在运行期由
+            # 子执行回写进同一份事实缓存，规划期一律延后探测（绝不提前探成
+            # unknown 把下游内联步锁死）
+            provided_so_far.update(
+                _procedure_provides(step.procedure, specs, cases, depth=0)
+            )
 
     return planned
+
+
+def _procedure_provides(
+    case_id: str,
+    block_specs: Mapping[str, BlockSpec],
+    case_specs: Mapping[str, CaseSpec],
+    *,
+    depth: int,
+) -> set[str]:
+    """被引用零碎（含嵌套引用）展开后的全部 ``provides`` 事实 id。"""
+    spec = case_specs.get(case_id)
+    if spec is None or depth >= 8:
+        return set()
+    found: set[str] = set()
+    for step in spec.effective_steps():
+        if step.block:
+            block = block_specs.get(step.block)
+            if block is not None:
+                found.update(block.provides)
+        elif step.procedure:
+            found.update(
+                _procedure_provides(step.procedure, block_specs, case_specs, depth=depth + 1)
+            )
+    return found
 
 
 __all__ = [

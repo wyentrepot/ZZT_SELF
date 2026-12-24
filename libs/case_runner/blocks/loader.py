@@ -612,18 +612,22 @@ def check_case_refs(
     *,
     sources: Mapping[str, str] | None = None,
     known_block_ids: Iterable[str] | None = None,
+    known_case_ids: Iterable[str] | None = None,
 ) -> list[str]:
-    """用例引用的块必须已声明 —— 两种编排写法都查（REQS-0042 D3-1）。
+    """用例引用的块/用例必须已声明 —— 两种编排写法都查（REQS-0042 D3-1 / REQS-0059）。
 
     - ``blocks[]``（老写法）：逐块查，文案与 0041 一致；
     - ``plan[]``（步骤实例化）：逐**步骤**查，错误信息点名「哪个用例的哪一步引用哪个块」——
-      同一个块可以被实例化多次，只报块 id 会分不清是哪一步写错了。
+      同一个块可以被实例化多次，只报块 id 会分不清是哪一步写错了；
+    - ``plan[].procedure``（引用用例，REQS-0059）：引用的用例 id 必须已声明；
+      这类步骤没有块，不进块引用检查。
 
     「``blocks`` 与 ``plan`` 都给」不是错误（以 ``plan`` 为准），这里只校验引用完整性；
     「给了一条提示」由入口层（``case_run check``）负责，属于提醒不是失败。
     """
     src = dict(sources or {})
     known = {spec.id for spec in blocks} | set(known_block_ids or ())
+    known_cases = set(known_case_ids or ())
     problems: list[str] = []
     for spec in cases:
         where = src.get(spec.id, f"case {spec.id!r}")
@@ -633,11 +637,102 @@ def check_case_refs(
                     f"{where}: case {spec.id!r} 引用了未声明的块：{block_id!r}"
                 )
         for step in spec.plan:
+            if step.procedure:
+                # 引用用例的步骤：查用例引用，不查块（它没有块）
+                if known_cases and step.procedure not in known_cases:
+                    problems.append(
+                        f"{where}: case {spec.id!r} 的步骤 {step.id!r} "
+                        f"引用了未声明的用例：{step.procedure!r}"
+                    )
+                continue
             if step.block not in known:
                 problems.append(
                     f"{where}: case {spec.id!r} 的步骤 {step.id!r} "
                     f"引用了未声明的块：{step.block!r}"
                 )
+    return problems
+
+
+def check_procedure_references(
+    cases: Iterable[CaseSpec],
+    *,
+    sources: Mapping[str, str] | None = None,
+    known_case_ids: Iterable[str] | None = None,
+) -> list[str]:
+    """用例引用用例的结构门禁（REQS-0059，三条硬规则，命中即拒绝入库）：
+
+    1. **引用存在**：``plan[].procedure`` 指向的用例必须已声明（与 check_case_refs
+       双保险，这里用全量声明清单判，不依赖调用方传参）；
+    2. **循环引用**：引用图里出现环（含自引用）→ 拒绝——递归执行没有自然出口；
+    3. **零碎先后边界**：被引用用例声明了 ``requires_before``（如②单表组网要求
+       ①档案下发在前）时，流程里**每个引用点**之前必须已经引用过那些前置零碎。
+       违反顺序直接拒绝，**不做兜底补步**——顺序错了作者自己改，引擎不悄悄补
+       （用户 2026-12-24 拍板的硬约束）。
+    """
+    src = dict(sources or {})
+    case_list = list(cases)
+    by_id = {spec.id: spec for spec in case_list}
+    known = {spec.id for spec in case_list} | set(known_case_ids or ())
+    problems: list[str] = []
+
+    # 规则 1：引用存在（全量清单口径）
+    for spec in case_list:
+        where = src.get(spec.id, f"case {spec.id!r}")
+        for ref in spec.procedure_refs():
+            if ref not in known:
+                problems.append(
+                    f"{where}: case {spec.id!r} 引用了未声明的用例：{ref!r}"
+                )
+
+    # 规则 2：循环引用（DFS 找环，报出完整环路径）
+    WHITE, GRAY, BLACK = 0, 1, 2
+    color: dict[str, int] = {spec.id: WHITE for spec in case_list}
+
+    def _visit(node: str, path: list[str]) -> None:
+        color[node] = GRAY
+        spec = by_id.get(node)
+        for ref in spec.procedure_refs() if spec else []:
+            if ref not in by_id:
+                continue  # 规则 1 已报
+            if color.get(ref, WHITE) == GRAY:
+                cycle = path[path.index(ref):] + [ref] if ref in path else [*path, ref]
+                problems.append(
+                    f"用例引用出现循环：{' → '.join(cycle)}"
+                    " —— 循环引用没有自然出口，拒绝入库（REQS-0059）"
+                )
+            elif color.get(ref, WHITE) == WHITE:
+                _visit(ref, [*path, ref])
+        color[node] = BLACK
+
+    for spec in case_list:
+        if color.get(spec.id, WHITE) == WHITE:
+            _visit(spec.id, [spec.id])
+
+    # 规则 3：零碎先后边界（逐引用点校验，位置敏感）
+    for spec in case_list:
+        where = src.get(spec.id, f"case {spec.id!r}")
+        referenced_so_far: set[str] = set()
+        for step in spec.plan:
+            if not step.procedure:
+                continue
+            target = by_id.get(step.procedure)
+            if target is None:
+                continue  # 规则 1 已报
+            for required in target.requires_before:
+                if required not in known:
+                    problems.append(
+                        f"{where}: 用例 {target.id!r} 的 requires_before 引用了"
+                        f"未声明的用例：{required!r}"
+                    )
+                    continue
+                if required not in referenced_so_far:
+                    problems.append(
+                        f"{where}: case {spec.id!r} 的步骤 {step.id!r} 引用零碎用例 "
+                        f"{target.id!r}，其前置零碎 {required!r} 没有在此之前被引用"
+                        " —— 零碎先后边界（如组网必须在档案下发之后），"
+                        "引用顺序错不做兜底补步，请改引用顺序（REQS-0059 硬约束）"
+                    )
+            referenced_so_far.add(step.procedure)
     return problems
 
 
@@ -747,6 +842,7 @@ def load_all(
         problems.extend(exc.problems)
 
     all_sources = {**sources["blocks"], **sources["facts"], **sources["cases"]}
+    case_ids = [spec.id for spec in report.cases]
     problems.extend(check_fact_refs(report.blocks, report.facts,
                                     sources=all_sources,
                                     require_registered=require_registered))
@@ -754,10 +850,15 @@ def load_all(
                                                  sources=all_sources))
     problems.extend(check_case_refs(report.cases, report.blocks,
                                     sources=all_sources,
-                                    known_block_ids=list_blocks()))
+                                    known_block_ids=list_blocks(),
+                                    known_case_ids=case_ids))
     problems.extend(check_block_metadata(report.blocks, sources=all_sources))
     problems.extend(check_procedure_judgement(report.cases, report.blocks,
                                               sources=all_sources))
+    # REQS-0059：用例引用用例的结构门禁（引用存在 / 循环引用 / 零碎先后边界）
+    problems.extend(check_procedure_references(report.cases,
+                                               sources=all_sources,
+                                               known_case_ids=case_ids))
     report.sources = sources
     report.problems = problems
     if strict and problems:
@@ -864,6 +965,7 @@ __all__ = [
     "check_case_refs",
     "check_block_metadata",
     "check_procedure_judgement",
+    "check_procedure_references",
     "REQUIRED_BLOCK_METADATA",
     "required_params",
     "is_parameterized",

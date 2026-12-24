@@ -1411,6 +1411,44 @@ class CasesService:
             ]
             self._tolerated[case_id] = extra_keys
             known.add(case_id)
+        if self._tolerated:
+            self._recheck_case_gates(bundle)
+
+    def _recheck_case_gates(self, bundle: Bundle) -> None:
+        """容忍通道补回的用例**补跑两道引用门禁**（REQS-0059 盲测发现的绕过口）。
+
+        loader 的跨用例检查（引用存在 / 循环引用 / 零碎先后边界）只挂在主加载路径上；
+        容忍通道把声明剥掉未来字段后单独校验补回，会绕过这两道门禁——2026-12-24
+        无上下文子代理盲测实测：带旧字段的坏声明 ``bundle.problems == []``，web 运行
+        入口只看 ``problems``，会放行。这里对全量用例按同一口径补查并把问题挂回
+        ``problems``（用例列得出，run 入口拒绝执行）；主加载期已经报过的同文案问题
+        去重，不重复计两次。
+        """
+        report = bundle.report
+        sources = dict(report.sources.get("cases") or {})
+        for case_id in self._tolerated:
+            sources.setdefault(case_id, "容忍通道补回的用例 %r" % case_id)
+        cases = report.cases
+        blocks = report.blocks
+        known_case_ids = {spec.id for spec in cases}
+        known_block_ids = {spec.id for spec in blocks}
+        fresh: list[str] = []
+        fresh += decl_loader.check_case_refs(
+            cases, blocks, sources=sources,
+            known_block_ids=known_block_ids, known_case_ids=known_case_ids,
+        )
+        fresh += decl_loader.check_procedure_references(
+            cases, sources=sources, known_case_ids=known_case_ids,
+        )
+        # 容忍通道补回后，主加载期「引用了未声明的用例」里被引用方现已声明的成了
+        # 陈账：摘掉（其余问题一个字不动）。这是主加载期报的错，补回后不再成立。
+        stale = [
+            problem
+            for problem in report.problems
+            if _stale_unknown_case_ref(problem, known_case_ids)
+        ]
+        merged = [problem for problem in report.problems if problem not in stale]
+        report.problems[:] = list(dict.fromkeys([*merged, *fresh]))
 
     @staticmethod
     def _is_tolerated_problem(
@@ -1424,6 +1462,7 @@ class CasesService:
             return False
         # 文案例子：``/tmp/data/cases/case_x.json: category: Extra inputs are not permitted``
         return source in problem or "/cases/" in problem or case_id in problem
+
 
     @property
     def runs_dir(self) -> Path:
@@ -2913,6 +2952,16 @@ class CasesService:
 # --------------------------------------------------------------------------- #
 # 路由工厂
 # --------------------------------------------------------------------------- #
+
+
+def _stale_unknown_case_ref(problem: str, known_case_ids: set[str]) -> bool:
+    """这条问题是不是「引用了未声明的用例」且被引用方**现已声明**（陈账）。
+
+    文案例子（loader 两个入口同文案）：``…: case 'x' 引用了未声明的用例：'y'``。
+    容忍通道把 y 补回声明集后，这条不再是真问题；继续留着会让 run 入口误拒。
+    """
+    match = re.search(r"引用了未声明的用例：'([^']+)'", problem)
+    return bool(match and match.group(1) in known_case_ids)
 
 
 def create_cases_router(

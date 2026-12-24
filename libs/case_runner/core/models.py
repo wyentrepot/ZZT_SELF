@@ -151,6 +151,18 @@ class StepSpec(BaseModel):
       这就是「一次下发 3 块不同档案」的实现方式（``blocks[]`` 只是块 id 列表，
       参数只能全 run 一份，做不到这件事）。
 
+    ``block`` / ``procedure``（二选一，REQS-0059「用例引用用例」）
+    ------------------------------------------------
+    - ``block``：引用**原子块**（既有写法，块 id 形如 ``nwk.topology``）；
+    - ``procedure``：引用**另一条 Procedure**（零碎用例，id 形如 ``meter_read_single``）。
+      执行器把被引用用例整条跑完、取它的四态 verdict 作为本步的块态
+      （pass→pass / fail→fail / blocked→skipped / inconclusive→unknown），
+      再按常规聚合规则向上传递——这就是「流程用例只写引用 + 聚合规则」的落点。
+      两层硬规则：
+      * ``block`` 与 ``procedure`` **必须恰好给一个**（都给/都不给加载期即报错）；
+      * ``procedure`` 步骤**不允许再声明 ``expect``**：判据归被引用用例（单一事实源），
+        引用层再写一份就是判据分叉。
+
     ``expect`` 语义（REQS-0044 §4.2「判据归属」，求值器见 ``core.expect``）
     ------------------------------------------------------------------
     块 = 传感器（只返回**观测**），"值符不符合期望"由**本步骤**声明、由求值器评。
@@ -186,12 +198,41 @@ class StepSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(min_length=1)  # 用例内唯一（同块多次实例化靠它区分）
-    block: str = Field(min_length=1)  # 块 id
-    params: dict[str, Any] = Field(default_factory=dict)  # 本步的块参数
+    block: str = Field(default="")  # 块 id；引用用例（procedure）的步骤留空
+    #: 引用另一条 Procedure（零碎用例）的 id；与 ``block`` 恰好二选一（REQS-0059）
+    procedure: str = Field(default="")
+    params: dict[str, Any] = Field(default_factory=dict)  # 本步的块参数 / 引用参数透传
     on_fail: Literal["stop", "continue"] = "stop"
     note: str = ""
     #: 本步的**期望**（声明式：list 多条 / dict 单条；空 = 没有判据，沿用块的 state）
     expect: list[dict[str, Any]] | dict[str, Any] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _check_block_xor_procedure(self) -> "StepSpec":
+        """``block`` 与 ``procedure`` 必须恰好给一个（REQS-0059 用例引用用例）。
+
+        引用用例的步骤不允许再声明 ``expect``：判据归被引用用例（单一事实源），
+        引用层再写一份就是判据分叉（改一处漏一处的那种口子）。
+        """
+        block = str(self.block or "").strip()
+        procedure = str(self.procedure or "").strip()
+        if block and procedure:
+            raise ValueError(
+                f"步骤 {self.id!r} 的 block 与 procedure 同时出现："
+                f"一步只能引用一个执行单元（块 {block!r} / 用例 {procedure!r}），二选一"
+            )
+        if not block and not procedure:
+            raise ValueError(
+                f"步骤 {self.id!r} 既没有 block 也没有 procedure："
+                "一步必须引用一个执行单元（原子块或零碎用例）"
+            )
+        if procedure and self.expect:
+            raise ValueError(
+                f"步骤 {self.id!r} 引用用例 {procedure!r} 却声明了 expect："
+                "判据归被引用用例（单一事实源），引用层不允许再写期望"
+                "——要改判据去改被引用的零碎用例本身"
+            )
+        return self
 
     @model_validator(mode="after")
     def _reject_reserved_params(self) -> "StepSpec":
@@ -418,6 +459,12 @@ class ProcedureSpec(BaseModel):
     #: 一句话描述（用户裁决「144 台账极简化」2026-11-25）：清单卡片的展示层文案，
     #: 只进 UI（用例名 + 一句话描述 + 展开箭头），不参与执行/判定；缺省空串 = 卡片只显用例名。
     description: str = ""
+    #: **零碎先后边界**（REQS-0059 用户硬约束）：本用例被其它流程引用时，
+    #: 这里列的零碎用例必须在引用点**之前**已被引用。典型：②单表组网要求
+    #: ①档案下发在前（没建档就查在网是无意义的判定）。加载期门禁
+    #: （loader.check_procedure_references）逐引用点校验，违反即拒绝入库，
+    #: **不做兜底补步**——顺序错了作者自己改，引擎不悄悄补。
+    requires_before: list[str] = Field(default_factory=list)
 
     @model_validator(mode="before")
     @classmethod
@@ -491,10 +538,22 @@ class ProcedureSpec(BaseModel):
     def step_ids(self) -> list[str]:
         return [step.id for step in self.effective_steps()]
 
-    def block_ids(self) -> list[str]:
-        """本次实际会执行的块 id（按步骤顺序，可能重复；``plan`` 形态下取自 ``plan``）。"""
+    def procedure_refs(self) -> list[str]:
+        """plan 里按序引用的**用例 id**（去重保序；REQS-0059 用例引用用例）。
 
-        return [step.block for step in self.effective_steps()]
+        只看 ``plan[].procedure``；老写法 ``blocks[]`` 引用的都是原子块，不出现在这里。
+        """
+
+        return list(dict.fromkeys(step.procedure for step in self.plan if step.procedure))
+
+    def block_ids(self) -> list[str]:
+        """本次实际会执行的块 id（按步骤顺序，可能重复；``plan`` 形态下取自 ``plan``）。
+
+        引用用例（``procedure``）的步骤不带块，这里不出现在清单里——
+        被引用用例内部的块归那条用例管，引用层不重复展开。
+        """
+
+        return [step.block for step in self.effective_steps() if step.block]
 
 
 class SuiteSpec(BaseModel):

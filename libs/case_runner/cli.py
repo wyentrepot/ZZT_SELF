@@ -1100,6 +1100,7 @@ def build_run_context(
         run_id=run_id,
         facts_ctx=facts_ctx,
         block_specs=bundle.block_specs,
+        case_specs=bundle.cases_by_id,
         block_params={key: dict(value) for key, value in (block_params or {}).items()},
         step_params={key: dict(value) for key, value in (step_params or {}).items()},
         stop_on_fail=stop_on_fail,
@@ -2538,8 +2539,38 @@ def _case_item(case: CaseSpec, bundle: Bundle) -> dict[str, Any]:
     expanded: list[dict[str, Any]] = []
     table: list[dict[str, Any]] = []
     for index, step in enumerate(case.effective_steps(), start=1):
-        spec = bundle.block_specs.get(step.block)
         on_fail_text = _step_on_fail_text(step)
+        if step.procedure:
+            # 引用用例的步骤（REQS-0059）：展示被引用用例，不按块找声明
+            sub = bundle.cases_by_id.get(step.procedure)
+            sub_title = sub.title if sub is not None else ""
+            expanded.append(
+                {
+                    "id": step.procedure,
+                    "procedure": step.procedure,
+                    "step_id": step.id,
+                    "on_fail": on_fail_text,
+                    "step_params": dict(step.params),
+                    "note": step.note,
+                    "title": sub_title,
+                    "needs": [],
+                    "provides": [],
+                    "params": {},
+                }
+            )
+            table.append(
+                {
+                    "no": index,
+                    "step_id": step.id,
+                    "block_id": f"引用用例 {step.procedure}" + (f"（{sub_title}）" if sub_title else ""),
+                    "block_title": sub_title or "引用用例",
+                    "params": dict(step.params),
+                    "on_fail": on_fail_text,
+                    "note": step.note,
+                }
+            )
+            continue
+        spec = bundle.block_specs.get(step.block)
         if spec is None:
             expanded.append(
                 {

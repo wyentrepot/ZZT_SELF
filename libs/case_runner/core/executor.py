@@ -184,6 +184,19 @@ OUTCOME_TO_BLOCK: dict[str, str] = {
     OUTCOME_INCONCLUSIVE: BLOCK_UNKNOWN,
 }
 
+#: 「用例引用用例」的嵌套深度上限（REQS-0059 运行期护栏）。
+#: 加载期门禁（loader.check_procedure_references）已拒绝循环引用，这里只兜运行期的底：
+#: 超过上限的引用步骤记 skipped（blocked），不再往下递归。
+MAX_PROCEDURE_DEPTH = 8
+
+#: 被引用用例 verdict 的人读短语（引用步骤 detail 用；业务语言，不带内部术语）
+PROCEDURE_VERDICT_PHRASES: dict[str, str] = {
+    OUTCOME_PASS: "通过",
+    OUTCOME_FAIL: "判据不成立",
+    OUTCOME_BLOCKED: "台架不具备",
+    OUTCOME_INCONCLUSIVE: "说不清",
+}
+
 
 def aggregate_verdict(verdicts: Iterable[str]) -> str:
     """按优先级 ``fail > blocked > inconclusive > pass`` 聚合多个结论。
@@ -552,8 +565,16 @@ class RunContext:
     run_id: str = ""
     facts_ctx: FactsContext = field(default_factory=FactsContext)
     block_specs: dict[str, BlockSpec] = field(default_factory=dict)
+    #: ``{case_id: CaseSpec}``：全部已声明用例，供「用例引用用例」（REQS-0059）的
+    #: 步骤在运行期取到被引用用例的声明；缺了引用的用例 → 该步记 skipped（blocked）。
+    case_specs: dict[str, CaseSpec] = field(default_factory=dict)
     block_params: dict[str, dict[str, Any]] = field(default_factory=dict)
     step_params: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: 引用层透传的参数（REQS-0059）：流程引用零碎时按名覆盖被引用用例内部步骤的
+    #: 既有参数（如 ``di``）；只覆盖**已存在**的参数键，不往块里塞陌生键。
+    param_overrides: dict[str, Any] = field(default_factory=dict)
+    #: 用例引用嵌套深度（运行期护栏）：加载期门禁已拒绝循环引用，这里再兜一层底。
+    depth: int = 0
     assert_evaluator: Callable[[dict[str, Any], Any], Any] | None = None
     stop_on_fail: bool = False
     extras: dict[str, Any] = field(default_factory=dict)
@@ -640,6 +661,11 @@ class BlockRecord:
     #: （unknown → 说不清），整条用例会被下游的 skipped 抬成 ``blocked``（台架不具备），
     #: 方向直接带错 —— 2026-12-03 盲测实测：绑表无应答被判 blocked，子代理据此去重启串口桥。
     carried_skip: bool = False
+    #: 本步引用的零碎用例**整条执行结果**（REQS-0059 用例引用用例；非引用步骤恒 None）。
+    #: 四态向上聚合：本步块态 = OUTCOME_TO_BLOCK[sub.verdict]，聚合规则一个字不改。
+    sub_result: "CaseRunResult | None" = None
+    #: 被引用用例的展示标题（业务名，报表零碎单列用）
+    sub_title: str = ""
 
     @property
     def outcome(self) -> str:
@@ -648,7 +674,7 @@ class BlockRecord:
         return BLOCK_TO_OUTCOME.get(self.state, OUTCOME_INCONCLUSIVE)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "block_id": self.block_id,
             "step_id": self.step_id or self.block_id,
             "state": self.state,
@@ -667,6 +693,14 @@ class BlockRecord:
             "assertion_id": self.assertion.assertion_id if self.assertion else "",
             "message": self.assertion.message if self.assertion else self.detail,
         }
+        if self.sub_result is not None:
+            # REQS-0059 零碎单列：引用步骤把被引用用例的完整结果嵌进来
+            # （子用例自己的四态 verdict + 步骤记录），报表层据此出「零碎单列 + 流程聚合」
+            data["sub_case"] = {
+                "title": self.sub_title,
+                **self.sub_result.to_dict(),
+            }
+        return data
 
 
 @dataclass
@@ -742,6 +776,25 @@ class CaseRunResult:
             for record in self.blocks
         ]
 
+    def sub_runs(self) -> list[dict[str, Any]]:
+        """被引用零碎用例的**单列**结论清单（REQS-0059「零碎单列 + 流程聚合」）。
+
+        每项 ``{case_id, title, verdict, failed_step, blocked_step}``，顺序即引用序。
+        没有引用步骤 → 空列表（``to_dict()`` 里也不出现该键，老用例输出逐字不变）。
+        """
+
+        return [
+            {
+                "case_id": record.sub_result.case_id,
+                "title": record.sub_title,
+                "verdict": record.sub_result.verdict,
+                "failed_step": record.sub_result.failed_step,
+                "blocked_step": record.sub_result.blocked_step,
+            }
+            for record in self.blocks
+            if record.sub_result is not None
+        ]
+
     def self_healed_entries(self) -> list[dict[str, Any]]:
         """全 run 的自愈留痕**扁平**列表（SH-2 / D4-4 的证据来源）。
 
@@ -777,7 +830,7 @@ class CaseRunResult:
         return merged
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "case_id": self.case_id,
             "run_id": self.run_id,
             "verdict": self.verdict,
@@ -800,6 +853,11 @@ class CaseRunResult:
             # 因为任何非空即「本 run 不成立，需重跑」（构造期已拒绝非空，见 __post_init__）
             INTERVENTIONS_KEY: [],
         }
+        subs = self.sub_runs()
+        if subs:
+            # REQS-0059：被引用零碎用例的单列结论（零碎单列 + 流程聚合两份都有）
+            data["sub_runs"] = subs
+        return data
 
 
 # --------------------------------------------------------------------------- #
@@ -1070,11 +1128,16 @@ def effective_params(
     """算出一个步骤**实际下发**的块参数（D3-2 优先级，不含保留键）。
 
     低 → 高：块声明 ``action`` < 步骤声明 ``StepSpec.params`` <
+    引用层透传 ``ctx.param_overrides``（REQS-0059，只覆盖既有键）<
     ``ctx.step_params[step_id]`` < ``ctx.block_params[block_id]``（run 级 ``--params``）。
 
     ``item`` 是 :class:`case_runner.core.planner.PlannedBlock`（有 ``block_id`` /
     ``step_id`` / ``params``）；传 dict 也行（测试/外部装配）。保留键 ``_assert`` /
     ``_cleanup`` 由 :func:`_call_params` 单独注入，这里不出现。
+
+    引用层透传的**防误伤规则**：只覆盖到此为止已经存在的参数键（块声明或步骤声明
+    给过的），不往块里塞它不认识的陌生键——流程引用零碎时 ``{"di": "…"}`` 应该改
+    抄读项，而不是把一个新参数漏进块执行体。
     """
 
     block_id = _field_of(item, "block_id")
@@ -1082,8 +1145,13 @@ def effective_params(
     step_declared = _field_of(item, "params") or {}
 
     params: dict[str, Any] = dict(spec.action) if spec is not None else {}
+    if step_declared:
+        params.update(step_declared)
+    if ctx.param_overrides:
+        params.update(
+            {key: value for key, value in ctx.param_overrides.items() if key in params}
+        )
     for layer in (
-        step_declared,
         ctx.step_params.get(step_id),
         ctx.block_params.get(block_id),
     ):
@@ -1207,6 +1275,89 @@ def _run_block(
         decisions=_merge_decisions(declared_decisions),
         observation=observation,
     )
+
+
+def _run_procedure_ref(
+    case: CaseSpec,
+    ctx: RunContext,
+    item: Any,
+    gating_facts: Mapping[str, FactValue],
+    *,
+    on_fail: str = "",
+) -> BlockRecord:
+    """执行一个「引用用例」步骤（REQS-0059 用例引用用例 + 四态向上聚合）。
+
+    把被引用零碎用例整条跑完（同一份事实缓存、同一个 run_id，参数按名透传），
+    取它的四态 verdict 折成本步块态：``pass→pass / fail→fail /
+    blocked→skipped / inconclusive→unknown``（:data:`OUTCOME_TO_BLOCK` 反查）。
+    之后聚合走 :func:`_verdict` 既有口径，**一个字不改**——
+    「全 pass→pass；任一 fail→fail；任一 blocked→blocked；说不清不冒充通过」
+    在流程层自动成立。
+    """
+
+    sub_id = str(_field_of(item, "procedure_id") or "")
+    step_id = _field_of(item, "step_id") or sub_id
+    assertion_id = _assertion_id(case.id, step_id)
+    snapshot = {key: _jsonable(value) for key, value in dict(item.params or {}).items()}
+    sub_spec = ctx.case_specs.get(sub_id)
+    if sub_spec is None:
+        return _record(
+            sub_id,
+            BLOCK_SKIPPED,
+            f"引用的用例声明缺失，无法执行：{sub_id}（加载期门禁应已拒绝该声明）",
+            ctx.run_id,
+            gating_facts,
+            assertion_id=assertion_id,
+            runnable=False,
+            step_id=step_id,
+            on_fail=on_fail,
+            params=snapshot,
+        )
+    if ctx.depth >= MAX_PROCEDURE_DEPTH:
+        return _record(
+            sub_id,
+            BLOCK_SKIPPED,
+            f"用例引用嵌套超过上限 {MAX_PROCEDURE_DEPTH} 层，疑似循环引用"
+            "（加载期门禁应已拒绝循环，这里只兜运行期的底）",
+            ctx.run_id,
+            gating_facts,
+            assertion_id=assertion_id,
+            runnable=False,
+            step_id=step_id,
+            on_fail=on_fail,
+            params=snapshot,
+        )
+
+    child = RunContext(
+        run_id=ctx.run_id,
+        facts_ctx=ctx.facts_ctx,
+        block_specs=ctx.block_specs,
+        case_specs=ctx.case_specs,
+        block_params=dict(ctx.block_params),
+        step_params=dict(ctx.step_params),
+        param_overrides={**ctx.param_overrides, **dict(item.params or {})},
+        depth=ctx.depth + 1,
+        assert_evaluator=ctx.assert_evaluator,
+        stop_on_fail=ctx.stop_on_fail,
+        extras=ctx.extras,
+    )
+    sub = execute_case(sub_spec, child)
+    state = OUTCOME_TO_BLOCK.get(sub.verdict, BLOCK_UNKNOWN)
+    phrase = PROCEDURE_VERDICT_PHRASES.get(sub.verdict, "说不清")
+    record = _record(
+        sub_id,
+        state,
+        f"{sub_spec.title}：{phrase}",
+        ctx.run_id,
+        gating_facts,
+        assertion_id=assertion_id,
+        step_id=step_id,
+        on_fail=on_fail,
+        params=snapshot,
+    )
+    record.sub_result = sub
+    record.sub_title = sub_spec.title
+    return record
 
 
 def _step_verdict(
@@ -1414,7 +1565,7 @@ def execute_case(
     do_stop = ctx.stop_on_fail if stop_on_fail is None else bool(stop_on_fail)
     facts_ctx = ctx.facts_ctx
 
-    planned = plan(case, facts_ctx, block_specs=ctx.block_specs)
+    planned = plan(case, facts_ctx, block_specs=ctx.block_specs, case_specs=ctx.case_specs)
 
     records: list[BlockRecord] = []
     assertions: list[AssertionResult] = []
@@ -1470,7 +1621,17 @@ def execute_case(
         else:
             live = facts_ctx.resolve(item.needs) if item.needs else {}
             unmet_live = {fid: fv for fid, fv in live.items() if not fv.satisfied}
-            if unmet_live:
+            if item.procedure_id:
+                # 「用例引用用例」（REQS-0059）：整条跑被引用零碎用例，
+                # 四态 verdict 折成本步块态后走同一套聚合
+                record = _run_procedure_ref(
+                    case,
+                    ctx,
+                    item,
+                    {**item.facts, **live},
+                    on_fail=effective_on_fail,
+                )
+            elif unmet_live:
                 record = _record(
                     item.block_id,
                     BLOCK_SKIPPED,
@@ -1493,11 +1654,12 @@ def execute_case(
         for fact_id, value in record.facts.items():
             if not value.satisfied:
                 unmet.setdefault(fact_id, value.to_dict())
+        step_owner_id = item.block_id or item.procedure_id
         if record.state == BLOCK_FAIL and not failed_block:
-            failed_block = item.block_id
+            failed_block = step_owner_id
             failed_step = step_id
         if record.state == BLOCK_SKIPPED and not blocked_block:
-            blocked_block = item.block_id
+            blocked_block = step_owner_id
             blocked_step = step_id
         # 断链判定按**本步生效的策略**：显式 on_fail 优先，否则跟 run 级 stop_on_fail。
         # 文案对老用例逐字不变（do_stop 且本步没声明 on_fail → "stop_on_fail=True"）。
@@ -1556,6 +1718,8 @@ __all__ = [
     "DECISION_WAIT",
     "INTERVENTIONS_KEY",
     "OUTCOME_TO_BLOCK",
+    "MAX_PROCEDURE_DEPTH",
+    "PROCEDURE_VERDICT_PHRASES",
     "SELF_HEALED_KEY",
     "SELF_HEAL_FIELDS",
     "BlockResult",

@@ -1,0 +1,65 @@
+{
+  "id": "meter_read_batch",
+  "title": "并发抄读",
+  "description": "零碎用例③的并发变体：并发抄表每表一帧，成功回装计数达标且无意外否认（判据单一事实源；此前判据写在流程用例里）",
+  "kind": "regression",
+  "category": {
+    "usage": "normal",
+    "domain": "CCO",
+    "scene": "抄表",
+    "region": "国网通用"
+  },
+  "protocols": [
+    "1376.2",
+    "645"
+  ],
+  "steps": [
+    {
+      "no": 1,
+      "do": "发起并发抄表任务（F1H-F1，每表一帧，通信协议类型 2 = 645 多功能表通信协议，抄读项 A 相电压），轮询任务快照直到终态或等满预算 130 秒",
+      "expect": "任务到终态：成功回装计数 ≥1（成功原样回装 F1H-F1）且否认数 =0（无意外否认）；否认明细与否认码列表、行明细照实进观测备查。等满预算任务未到终态或全程无应答 → 说不清（观测不完整，不折算成任何结论）；任务创建被拒或地址非法 → 配置问题（未下发，说不清）"
+    }
+  ],
+  "needs": [
+    "bench.simcon_online"
+  ],
+  "requires_before": [
+    "archive_ready"
+  ],
+  "plan": [
+    {
+      "id": "b1",
+      "block": "meter.batch_read",
+      "params": {
+        "mode": "batch",
+        "protocol_type": 2,
+        "di": "02010100",
+        "wait_s": 130
+      },
+      "on_fail": "stop",
+      "expect": [
+        {
+          "op": "complete"
+        },
+        {
+          "op": "ge",
+          "field": "成功数",
+          "value": 1
+        },
+        {
+          "op": "eq",
+          "field": "否认数",
+          "value": 0
+        }
+      ],
+      "note": "并发抄读判据单一事实源（REQS-0059）：成功回装 ≥1 且无意外否认（出处 CASE-BACKLOG §F0 第2节——成功原样回装/失败回空载荷）；否认明细与否认码列表、行明细照实进观测备查；expect_timeout 不给 = 任务按 expect_rules 并抄档 99s 下发；等待预算 130s 写死（单表业务超时 99s 档叠加 30s 收尾轮询余量）；『同表在抄 111（6F）』本台架触发不了，不在判据内"
+    }
+  ],
+  "asserts": [],
+  "tags": [
+    "meter",
+    "batch",
+    "645",
+    "fragment"
+  ]
+}

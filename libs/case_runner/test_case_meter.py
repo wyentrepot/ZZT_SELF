@@ -8,12 +8,15 @@
 =============================  =============================================
 用例                           结构
 =============================  =============================================
-``meter_daily``（**不复位**）   6 步：档案 → 查档 → 组网 → 绑表 → 抄表（电能/电压）
-``meter_first_join``（**含复位**） 7 步：复位 → 档案 → 查档 → 组网 → 绑表 → 抄表
+``meter_daily``（**不复位**）   引用零碎①档案 → ②组网 + 内联绑表 + 引用零碎③抄表（电能/电压）
+``meter_first_join``（**含复位**） 复位 → 引用零碎①→②→绑表→引用零碎③
 
-REQS-0044（2026-11-24）重构：①查档步（archive.query）为必备步（§8.1 第1条，6/7 步）；
-②判据归位——抄表类块只报观测，「有值且可解」由步骤 expect 判，不再比对 1234.56/220.1
-真值（§8.1 第4条）；③等待预算写死在用例（§8.1 第3条，组网 300s 也显式给）。
+REQS-0044（2026-11-24）重构：判据归位——抄表类块只报观测，「有值且可解」由步骤
+expect 判，不再比对 1234.56/220.1 真值（§8.1 第4条）。
+REQS-0059（2026-12-24）分层重构：建档+查档上收零碎①（archive_ready）、组网判定上收
+零碎②（nwk_onnet）、点抄判据上收零碎③（meter_read_single）；流程只写引用与内联绑表，
+判据单一事实源（引用步禁 expect）；前置边界（组网前必有档案下发）由 requires_before
+声明、loader 逐引用点校验。
 =============================  =============================================
 
 用户裁决（v9）：**拆成两条用例**；D9-2 方案映射 ``meter_smoke_min=[bench_ready,
@@ -71,44 +74,30 @@ from case_runner.core.models import (
 from case_runner.core.planner import FactsContext, plan
 
 # --------------------------------------------------------------------------- #
-# 两条用例的定稿结构（D9-1）
+# 两条用例的定稿结构（D9-1 + REQS-0059 分层）
 # --------------------------------------------------------------------------- #
 
 DAILY = "meter_daily"
 FIRST_JOIN = "meter_first_join"
 
-#: ``meter_daily``：**不复位**的日常主线（0044 §8.1 第1条：查档步必备 → 6 步）
-DAILY_STEP_IDS = ["s1", "s1b", "s2", "s3", "s4", "s5"]
-DAILY_BLOCK_ORDER = [
-    "archive.add",
-    "archive.query",
-    "nwk.topology",
-    "meter.addr_probe",
-    "meter.read_645",
-    "meter.read_645",
-]
-DAILY_NEEDS = ["bench.simcon_online"]
-DAILY_TAGS = ["meter", "645", "voltage", "daily", "smoke"]
-
-#: ``meter_first_join``：**含复位**的首次组网（含查档步 → 7 步）
-JOIN_STEP_IDS = ["s1", "s2", "s2b", "s3", "s4", "s5", "s6"]
-JOIN_BLOCK_ORDER = [
-    "reset.sta",
-    "archive.add",
-    "archive.query",
-    "nwk.topology",
-    "meter.addr_probe",
-    "meter.read_645",
-    "meter.read_645",
-]
-JOIN_NEEDS = ["bench.sta_online", "bench.simcon_online"]
-JOIN_TAGS = ["meter", "645", "first-join"]
-
-#: 两条用例共用的两个数值（台架寄存器既有事实）
+#: 两条流程共用的两个数值（台架寄存器既有事实）
 ENERGY_DI = "00010000"
 ENERGY_VALUE = 1234.56
 VOLTAGE_DI = "02010100"
 VOLTAGE_VALUE = 220.1
+
+#: ``meter_daily``：**不复位**的日常主线（5 步：引用①→引用②→绑表→引用③电能→引用③电压）
+DAILY_STEP_IDS = ["s_ref1", "s_ref2", "s3", "s_ref3", "s_ref4"]
+DAILY_REFS = ["archive_ready", "nwk_onnet", "meter_read_single", "meter_read_single"]
+DAILY_DI_REFS = [ENERGY_DI, VOLTAGE_DI]
+DAILY_NEEDS = ["bench.simcon_online"]
+DAILY_TAGS = ["meter", "645", "voltage", "daily", "smoke"]
+
+#: ``meter_first_join``：**含复位**的首次组网（6 步：复位→引用①→引用②→绑表→引用③×2）
+JOIN_STEP_IDS = ["s1", "s_ref1", "s_ref2", "s4", "s_ref3", "s_ref4"]
+JOIN_REFS = ["archive_ready", "nwk_onnet", "meter_read_single", "meter_read_single"]
+JOIN_NEEDS = ["bench.sta_online", "bench.simcon_online"]
+JOIN_TAGS = ["meter", "645", "first-join"]
 
 #: 台架事实：模拟电表脑地址（``case_defaults.meter_addr`` 同值；645 帧地址域不反转）
 BENCH_ADDR = "123456789012"
@@ -125,18 +114,9 @@ STUBBED_BLOCKS = ("reset.sta", "archive.add", "archive.query", "nwk.topology")
 #: ``nwk.topology`` 块声明里的等待上限默认值（用例不得覆盖）
 TOPOLOGY_WAIT_S = 300.0
 
-#: 表侧三步的参数覆盖（按块而不是按 step id，两条用例共用：同一个块同一份参数）
-#: 三步读的等待预算（真机实测驱动）：
-#: - ``expect_timeout`` = 15s（单数据项往返 2.3–2.6s 的 6 倍余量；显式值存在时不查 03H-F7）
-#: - ``wait_s`` = 绑表 60s / 两次读 30s（吸收冷启动瞬态；``meter_first_join`` 绑表 180s）
+#: 流程内联绑表步的参数覆盖（点抄判据/预算已上收零碎③，见零碎声明测试）
 READ_PARAMS = {
-    # 0044 §8.1 第4条：``expect_value`` 判据搬进步骤期望（默认只验「有值且可解」），
-    # 块参数不再带 expect_value；显式比对由 Procedure 的 expect.eq 声明
-    "meter.addr_probe": {"expect_timeout": READ_EXPECT_TIMEOUT, "wait_s": 60},
-    "meter.read_645": [
-        {"di": ENERGY_DI, "expect_timeout": READ_EXPECT_TIMEOUT, "wait_s": 30},
-        {"di": VOLTAGE_DI, "expect_timeout": READ_EXPECT_TIMEOUT, "wait_s": 30},
-    ],
+    "meter.addr_probe": {"expect_timeout": READ_EXPECT_TIMEOUT},
 }
 
 DATA_DIR = pathlib.Path(loader.DATA_DIR)
@@ -299,19 +279,11 @@ def load_case(case_id: str) -> CaseSpec:
     return cases[case_id]
 
 
-def structure(case_id: str) -> tuple[list[str], list[str]]:
-    """``(step ids, block order)``：两条用例的结构对照表。"""
-    return (
-        (DAILY_STEP_IDS, DAILY_BLOCK_ORDER)
-        if case_id == DAILY
-        else (JOIN_STEP_IDS, JOIN_BLOCK_ORDER)
-    )
-
-
-def read_slice(case_id: str) -> slice:
-    """两个抄表步（电能 / 电压）在 plan 里的下标区间（查档步插入后 +1）。"""
-    offset = 0 if case_id == DAILY else 1  # first_join 的 s1 是复位
-    return slice(offset + 4, offset + 6)
+def structure(case_id: str) -> tuple[list[str], list[str], list[str]]:
+    """``(step ids, 引用序, 内联块序)``：两条流程用例的结构对照表。"""
+    if case_id == DAILY:
+        return (DAILY_STEP_IDS, DAILY_REFS, ["meter.addr_probe"])
+    return (JOIN_STEP_IDS, JOIN_REFS, ["reset.sta", "meter.addr_probe"])
 
 
 def payloads_for(_case_id: str = DAILY) -> dict[str, str]:
@@ -345,6 +317,7 @@ def run_case(case_id: str, simcon) -> object:
         run_id="run-%s" % case_id,
         facts_ctx=FactsContext(probe=all_yes),
         block_specs=block_specs(),
+        case_specs={case.id: case for case in loader.load_cases()},
         extras={"simcon": simcon},
     )
     return execute_case(load_case(case_id), ctx)
@@ -371,21 +344,29 @@ def test_meter_read_case_is_gone() -> None:
 @pytest.mark.parametrize("case_id", [DAILY, FIRST_JOIN])
 def test_case_is_plan_only_with_declared_step_order(case_id: str) -> None:
     case = load_case(case_id)
-    step_ids, block_order = structure(case_id)
+    step_ids, refs, block_order = structure(case_id)
     assert case.uses_plan is True, "必须用 plan 显式声明（同块两次实例化）"
     assert case.blocks == [], "blocks 是冗余的：plan 已完整表达执行序"
     assert [step.id for step in case.plan] == step_ids
     assert len({step.id for step in case.plan}) == len(step_ids), "step id 必须唯一"
-    assert [step.block for step in case.plan] == block_order, (
-        "%s 的块序列被改了：期望 %s" % (case_id, block_order)
+    assert [step.block for step in case.plan if step.block] == block_order, (
+        "%s 的内联块序被改了：期望 %s" % (case_id, block_order)
     )
+    assert [step.procedure for step in case.plan if step.procedure] == refs, (
+        "%s 的引用序被改了：期望 %s" % (case_id, refs)
+    )
+    for step in case.plan:
+        # REQS-0059：block/procedure 恰好二选一；引用步禁 expect（判据单一事实源）
+        assert bool(step.block) != bool(step.procedure), step.id
+        if step.procedure:
+            assert not step.expect, (step.id, "引用步不得自带 expect")
     assert all(step.on_fail == "stop" for step in case.plan), "每步 on_fail 必须显式 stop"
 
 
 def test_meter_daily_has_no_reset_step() -> None:
     """★ D9-1 核心守卫：日常主线**不复位** —— 复位是物理副作用，且复位后链路要十几分钟才好。"""
     case = load_case(DAILY)
-    used = {step.block for step in case.plan} | set(case.blocks)
+    used = {step.block for step in case.plan if step.block} | set(case.blocks)
     assert "reset.sta" not in used, (
         "meter_daily 不得含 reset.sta：日常回归不复位（真机实测复位后链路恢复要十几分钟量级，"
         "而读取本身只要 2.3–2.6s）；复位只属于 meter_first_join"
@@ -402,7 +383,7 @@ def test_meter_daily_has_no_reset_step() -> None:
 def test_meter_first_join_starts_with_reset() -> None:
     """★ D9-1 核心守卫：首次组网**必须复位**，且复位排在第一步（先复位再建档组网）。"""
     case = load_case(FIRST_JOIN)
-    used = {step.block for step in case.plan} | set(case.blocks)
+    used = {step.block for step in case.plan if step.block} | set(case.blocks)
     assert "reset.sta" in used, (
         "meter_first_join 必须含 reset.sta：用户原话「第一次组网需要复位 sta。之后就按需复位。」"
     )
@@ -421,74 +402,92 @@ def test_meter_first_join_starts_with_reset() -> None:
 def test_plan_has_no_search_meter_or_route_restart(case_id: str) -> None:
     """D6-2：搜表（11H-F5）与重启路由（12H-F1）不是入网手段，禁止进用例。"""
     case = load_case(case_id)
-    used = {step.block for step in case.plan} | set(case.blocks)
+    used = {step.block for step in case.plan if step.block} | set(case.blocks)
     assert "nwk.active_registration" not in used, "搜表块禁止进用例（用户原话「不要多出什么搜表之类的」）"
     assert "nwk.route_restart" not in used, "重启路由是可选路由控制，不是入网手段"
     assert "meter.brain_local" not in used, "表端脑本地对照已移出：用例只做抄表主线"
-    _, block_order = structure(case_id)
+    _, refs, block_order = structure(case_id)
     assert used == set(block_order), "除了主线动作的块，不许出现别的块：%s" % sorted(used)
+    assert {step.procedure for step in case.plan if step.procedure} == set(refs), (
+        "除了声明的零碎引用，不许引用别的用例"
+    )
+
+
+def _expanded_block_steps(
+    case: CaseSpec, cases_by_id: dict | None = None, depth: int = 0
+) -> list:
+    """把引用步**展开**成被引用零碎的内联块步序列（递归），用于声明级事实链检查。
+
+    REQS-0059 后流程的块步只挂在内联绑表上，链式事实（档案→组网→绑表→抄读）由
+    引用链在运行期经共享事实缓存成立；声明级检查按「展开后的真实执行序」走。
+    """
+    cases_by_id = cases_by_id or {c.id: c for c in loader.load_cases()}
+    out = []
+    for step in case.plan:
+        if step.block:
+            out.append(step)
+        elif step.procedure:
+            assert depth < 8, f"引用嵌套过深：{case.id}/{step.id}"
+            out.extend(
+                _expanded_block_steps(cases_by_id[step.procedure], cases_by_id, depth + 1)
+            )
+    return out
 
 
 @pytest.mark.parametrize("case_id", [DAILY, FIRST_JOIN])
 def test_plan_references_only_known_blocks_and_facts(case_id: str) -> None:
     known_blocks = {spec.id for spec in loader.load_blocks()}
+    known_cases = {case.id for case in loader.load_cases()}
     known_facts = {spec.id for spec in loader.load_facts()}
     case = load_case(case_id)
-    assert [step.block for step in case.plan if step.block not in known_blocks] == []
+    assert [
+        step.block for step in case.plan if step.block and step.block not in known_blocks
+    ] == []
+    assert [
+        step.procedure
+        for step in case.plan
+        if step.procedure and step.procedure not in known_cases
+    ] == []
     assert [fact for fact in case.needs if fact not in known_facts] == []
 
-    # 每个块的块级 needs 由「用例 needs ∪ 前序步骤 provides」覆盖（REQS-0044 AC-5
-    # 事实链：archive.written / nwk.joined / sta.addr_obtained 是运行内事实，由前序步
-    # 回写，故意不进用例 needs——它们是链式结论，不是台架预检事实）
+    # 展开后的每个块步，其块级 needs 由「用例 needs ∪ 前序步骤 provides」覆盖
+    # （REQS-0044 AC-5 事实链：archive.written / nwk.joined / sta.addr_obtained 是运行内
+    # 事实，由前序步回写，故意不进用例 needs——它们是链式结论，不是台架预检事实）
     specs = block_specs()
     declared = set(case.needs)
     provided_so_far: set[str] = set()
-    for step in case.plan:
+    for step in _expanded_block_steps(case):
         missing = set(specs[step.block].needs) - declared - provided_so_far
         assert missing == set(), (
-            f"步骤 {step.id} 的块前置事实 {sorted(missing)} 既不在用例 needs、"
-            "也没有前序步骤 provides（事实链断裂）"
+            f"步骤 {step.id}（展开自 {case.id}）的块前置事实 {sorted(missing)} "
+            "既不在用例 needs、也没有前序步骤 provides（事实链断裂）"
         )
         provided_so_far.update(specs[step.block].provides)
 
 
 @pytest.mark.parametrize("case_id", [DAILY, FIRST_JOIN])
 def test_plan_carries_the_step_expects_and_params(case_id: str) -> None:
-    """判据归步骤（REQS-0044 §4.2）：抄表类步骤都声明 expect；参数口径沿用 0042 D8-3。
+    """判据单一事实源（REQS-0059）：流程内联步才带 expect；引用步不带、只按名透传。
 
-    覆盖行为说明（D7-1）：旧断言「plan 带 expect_value=1234.56/220.1」已删除 ——
-    0044 §8.1 第4条改为「默认只验有值且可解，显式给期望值才比对」，期望值不再进块参数，
-    改为校验步骤 expect 的声明式判据（CS合法/DI回显/异常应答/数值 has_value）。
+    0044 §4.2 的「判据归步骤」在零碎里仍成立（零碎①②③的判据由
+    ``test_cases_declaration`` 的零碎测试钉死）；流程层只钉内联绑表步。
     """
-    step_ids, _ = structure(case_id)
+    _, refs, _ = structure(case_id)
     steps = {step.id: step for step in load_case(case_id).plan}
-    add_id, query_id = ("s1", "s1b") if case_id == DAILY else ("s2", "s2b")
-    topo_id = "s2" if case_id == DAILY else "s3"
     addr_id = "s3" if case_id == DAILY else "s4"
-    energy_id = "s4" if case_id == DAILY else "s5"
-    voltage_id = "s5" if case_id == DAILY else "s6"
 
-    # 步骤判据（声明式 expect）：建档=写入确认；查档=在档；组网=ge_field 门槛；
-    # 绑表=地址一致；抄表=CS合法 + 非异常应答 + DI回显 + 数值有值（不比真值）
-    ops_of = lambda sid: [item["op"] for item in steps[sid].expect]  # noqa: E731
-    fields_of = lambda sid: [item.get("field") for item in steps[sid].expect]  # noqa: E731
-    assert "eq" in ops_of(add_id) and "写入确认" in fields_of(add_id)
-    assert "在档" in fields_of(query_id), "查档步必须声明「在档」期望（AC-2 的「含」方向）"
-    assert "ge_field" in ops_of(topo_id) and "在网从节点数" in fields_of(topo_id)
-    assert "地址一致" in fields_of(addr_id)
-    for sid in (energy_id, voltage_id):
-        expect_fields = fields_of(sid)
-        for field in ("CS合法", "异常应答", "DI回显", "数值"):
-            assert field in expect_fields, "%s 缺期望字段 %s" % (sid, field)
-        has_value = [i for i in steps[sid].expect if i["op"] == "has_value"]
-        assert has_value and has_value[0]["field"] == "数值", (
-            "%s 默认只验「有值且可解」（0044 §8.1 第4条），不得写死数值真值" % sid
-        )
-        assert "eq" not in ops_of(sid) or all(
-            item.get("field") != "数值" for item in steps[sid].expect if item["op"] == "eq"
-        ), "%s 不得把数值真值写进默认期望" % sid
+    # 引用步：无 expect，读步只透传 di
+    for step in steps.values():
+        if step.procedure:
+            assert not step.expect, (step.id, "引用步不得自带 expect（判据继承零碎）")
+    dis = [
+        step.params.get("di")
+        for step in steps.values()
+        if step.procedure == "meter_read_single"
+    ]
+    assert dis == [ENERGY_DI, VOLTAGE_DI], dis
 
-    # 参数口径：数值/超时必须一致；``wait_s`` 因用例而异（另有用例校验）
+    # 内联绑表步：判据（地址一致）与单次上限口径不变；wait_s 因流程而异（另测）
     def subset(actual: dict, expected: dict) -> None:
         for key, value in expected.items():
             if key == "wait_s":
@@ -497,56 +496,53 @@ def test_plan_carries_the_step_expects_and_params(case_id: str) -> None:
 
     subset(steps[addr_id].params, READ_PARAMS["meter.addr_probe"])
     assert "expect_value" not in steps[addr_id].params, "13H 只判地址，不判数值"
-    subset(steps[energy_id].params, READ_PARAMS["meter.read_645"][0])
-    subset(steps[voltage_id].params, READ_PARAMS["meter.read_645"][1])
-    # 查档步给 meter_addr（null → 加载期解析成默认地址）；组网步只写等待预算
-    assert steps[query_id].params.get("meter_addr"), "查档步必须带表地址（null 取默认）"
-    assert set(steps[topo_id].params) == {"wait_s"}, (
-        "组网步只允许显式等待预算，不得夹带其它参数覆盖"
-    )
+    fields = [item.get("field") for item in steps[addr_id].expect]
+    assert "地址一致" in fields, fields
 
 
 @pytest.mark.parametrize("case_id", [DAILY, FIRST_JOIN])
 def test_plan_pins_read_wait_budget_and_skips_03h_f7(case_id: str) -> None:
-    """三个读步显式 ``expect_timeout``：预算可控，且**不再走 03H-F7 取 t**（D5-2 的回落口）。
+    """内联绑表步显式钉 ``expect_timeout``；点抄预算上收零碎③（REQS-0059）。
 
     为什么必须钉死：台架 03H-F7 若回 t=90s，每步等待会变成 t+5s=95s，三步就能吃掉
     285s，叠上组网 300s 会顶穿整轮 600s 上限。显式值存在时
     ``resolve_expect_timeout`` 直接返回（**不查 03H-F7**），口径 = 实测往返 2.3–2.6s 的
-    6 倍余量。组网（唯一等待型判据）仍保持块默认 300s，不在这里压。
+    6 倍余量。组网预算写死零碎②，流程不再压。
     """
-    step_ids, _ = structure(case_id)
+    _, _, _ = structure(case_id)
     steps = {step.id: step for step in load_case(case_id).plan}
-    read_ids = step_ids[-3:]
-    for step_id in read_ids:
-        assert steps[step_id].params.get("expect_timeout") == READ_EXPECT_TIMEOUT, step_id
-    for step_id in step_ids[:-3]:
-        assert "expect_timeout" not in steps[step_id].params, (
-            f"{step_id} 不该改等待上限：复位/档案/组网用块声明默认"
-        )
+    for step_id, step in steps.items():
+        if step.block == "meter.addr_probe":
+            assert step.params.get("expect_timeout") == READ_EXPECT_TIMEOUT, step_id
+        else:
+            assert "expect_timeout" not in step.params, (
+                f"{step_id} 不该改等待上限：预算/判据归零碎或块默认，引用层只按名透传"
+            )
 
+    # 零碎③同样显式钉 15s（判据/预算单一事实源）
     specs = block_specs()
     ctx = RunContext(run_id="r", block_specs=specs)
-    planned = plan(load_case(case_id), FactsContext(probe=all_yes), block_specs=specs)
-    effective = effective_params(specs["meter.read_645"], planned[-1], ctx)
+    frag = load_case("meter_read_single")
+    planned = plan(frag, FactsContext(probe=all_yes), block_specs=specs)
+    effective = effective_params(specs["meter.read_645"], planned[0], ctx)
     assert float(effective["expect_timeout"]) == float(READ_EXPECT_TIMEOUT)
 
 
 #: 等待预算（2026-11-23 真机实测：复位后链路恢复≈10 分钟；冷启动存在瞬态）
+#: REQS-0059：流程只保留内联绑表的预算（daily 60s / 首次 180s）；组网 300s 在零碎②、
+#: 点抄 30s 在零碎③，均由零碎声明测试钉死。
 EXPECTED_WAIT_S = {
-    # 0044 §8.1 第3条：等待预算写死在用例——组网 300s 也显式给（旧口径「用声明默认」废除）
-    DAILY: {"s2": 300, "s3": 60, "s4": 30, "s5": 30},
-    FIRST_JOIN: {"s3": 300, "s4": 180, "s5": 30, "s6": 30},
+    DAILY: {"s3": 60},
+    FIRST_JOIN: {"s4": 180},
 }
 
 
 @pytest.mark.parametrize("case_id", [DAILY, FIRST_JOIN])
 def test_plan_writes_wait_budget_to_absorb_cold_start(case_id: str) -> None:
-    """读步显式带 ``wait_s``：吸收「桥刚起 / CCO 忙」这类冷启动瞬态。
+    """内联绑表步显式带 ``wait_s``：吸收「桥刚起 / CCO 忙」这类冷启动瞬态。
 
     为什么现在要写（推翻此前的"延展口先预留"）：真机实测 23% 的冷启动首探会回空帧，
     而重试一次即通过；不给预算就必须人工重跑，违反零参与。
-    预算上限仍受 PLAN §0.4 约束：整轮最坏 < 600s。
     """
     expected = EXPECTED_WAIT_S[case_id]
     got = {step.id: (step.params or {}).get("wait_s", 0) for step in load_case(case_id).plan}
@@ -554,7 +550,7 @@ def test_plan_writes_wait_budget_to_absorb_cold_start(case_id: str) -> None:
         assert got.get(step_id) == want, (
             "%s 的 %s 等待预算应为 %ss，实际 %r" % (case_id, step_id, want, got.get(step_id))
         )
-    # 非等待型步（复位/建档/查档）一律不写 wait_s；等待型步必须显式给（缺预算视为缺判据）
+    # 其余步（复位/引用步）一律不写 wait_s——引用层只按名透传已有参数
     for step_id, value in got.items():
         if step_id not in expected:
             assert value == 0, "%s 的 %s 不该写 wait_s（非等待型步骤）" % (case_id, step_id)
@@ -562,85 +558,76 @@ def test_plan_writes_wait_budget_to_absorb_cold_start(case_id: str) -> None:
 
 @pytest.mark.parametrize("case_id", [DAILY, FIRST_JOIN])
 def test_plan_does_not_shrink_nwk_wait_budget(case_id: str) -> None:
-    """等待预算硬规则（0044 §8.1 第3条）：组网预算**写死在用例**且不得压小。
+    """等待预算硬规则：组网预算写死**零碎②**（300s，不得压小）；流程不得内联第二个等待型判据。
 
-    覆盖行为说明（D7-1）：旧断言「用例不得写 wait_s、保持块默认」已被 v2 拍板 #3
-    取代 —— 现在要求用例**显式给** 300s（缺预算视为缺判据，loader 门禁拦截），
-    数值仍不得低于块默认（压小会把「还在入网」判成「明确不足」）。
+    0044 §8.1 第3条口径不变，落点随 REQS-0059 上收：预算的单一事实源在零碎②，
+    流程引用即继承；流程层再内联等待型块会造成预算叠加顶穿整轮上限。
     """
     specs = block_specs()
     ctx = RunContext(run_id="r", block_specs=specs)
-    planned = plan(load_case(case_id), FactsContext(probe=all_yes), block_specs=specs)
+    frag = load_case("nwk_onnet")
+    planned = plan(frag, FactsContext(probe=all_yes), block_specs=specs)
     topology = [item for item in planned if item.block_id == "nwk.topology"]
-    assert len(topology) == 1, "组网判据必须恰好一个（10H-F21），实际 %d" % len(topology)
+    assert len(topology) == 1, "零碎②的组网判据必须恰好一个（10H-F21），实际 %d" % len(topology)
     effective = effective_params(specs["nwk.topology"], topology[0], ctx)
     assert float(block_action_params(effective)["wait_s"]) == TOPOLOGY_WAIT_S, (
-        "nwk.topology 的 wait_s 必须显式 300s（写死在用例，0044 §8.1 第3条）："
+        "nwk.topology 的 wait_s 必须显式 300s（写死在零碎②）："
         "台架实测一轮入网约 240s，压小会把「还在入网」判成「明确不足」"
     )
     assert "poll_interval_s" not in effective
-    # 其余等待型块一次都不该出现在用例里（多块默认值叠加会顶穿整轮 600s 上限）
+    # 流程层：组网只经引用②执行，不得再内联等待型块
+    case = load_case(case_id)
     waiting_blocks = {"nwk.topology", "nwk.route_status", "nwk.nodes_online"}
-    used_waiting = [step.block_id for step in planned if step.block_id in waiting_blocks]
-    assert used_waiting == ["nwk.topology"], (
-        "一个用例只允许一个等待型判据，实际出现：%s" % used_waiting
+    used_waiting = [step.block for step in case.plan if step.block in waiting_blocks]
+    assert used_waiting == [], (
+        "组网预算已上收零碎②，流程不得再内联等待型判据：%s" % used_waiting
     )
 
 
-def test_steps_text_documents_six_steps_for_daily() -> None:
-    """``meter_daily`` 人读说明 6 步（0044 §8.1 第1条：含查档步）；标题写明「不复位，日常」。"""
+def test_steps_text_documents_five_steps_for_daily() -> None:
+    """``meter_daily`` 人读说明 5 段（引用①→引用②/绑表/引用③电能/引用③电压）。"""
     case = load_case(DAILY)
-    assert [step.no for step in case.steps] == list(range(1, 7))
-    archive, query, nwk, addr, energy, voltage = case.steps
+    assert [step.no for step in case.steps] == list(range(1, 6))
+    archive, nwk, addr, energy, voltage = case.steps
 
-    assert "11H-F1" in archive.do and "写入确认" in archive.expect
-    assert "不复位" in archive.do, "第 1 步就要交代本流程不复位（与首次组网区分）"
-    assert "10H-F2" in query.do and "唯一出口" in query.do, (
-        "查档步是「回了确认却没落地」的唯一出口（0044 §8.1 第1条必备步）"
+    assert "archive_ready" in archive.do and "不复位" in archive.do, (
+        "第 1 段就要交代本流程不复位（与首次组网区分）"
     )
-    assert "10H-F21" in nwk.do and "98%" in nwk.expect, (
-        "组网判据要照 KB 写：在网从节点数 ≥ ceil(档案数 × 98%)"
+    assert "nwk_onnet" in nwk.do and "300 秒" in nwk.do, (
+        "组网段写明引用零碎②与 300 秒预算"
     )
-    assert "13H" in addr.do and "不是抄表" in addr.do, (
+    assert "13H" in addr.do and "不是抄表" in addr.do and "60s" in addr.do, (
         "13H 回本表地址 ≠ 抄表：文案里必须写明，避免又被当成「抄表通了」"
     )
     assert "正向有功总电能" in energy.do and "数值可解" in energy.expect
-    assert "不比对数值真值" in energy.expect, "默认判据必须写明不校验数值真值（0044 §8.1 第4条）"
-    assert "A 相电压" in voltage.do and "数值可解" in voltage.expect
-    # 等待预算写死在人读说明里（0044 §8.1 第3条）
-    for step, budget in ((nwk, "300 秒"), (addr, "60s"), (energy, "30s"), (voltage, "30s")):
-        assert budget in step.do, (step.no, step.do)
+    assert "A 相电压" in voltage.do
 
     assert set(DAILY_TAGS) <= set(case.tags), case.tags
-    # 144 极简口径（工位 S，2026-11-25）：动作链不再进 title，改由 description
-    # 一句话承载（清单卡片说明行，仍是一眼可见）
     for action in ("档案", "组网", "绑表", "抄表"):
         assert action in case.description, "描述要能一眼看出动作：缺 %r" % action
 
 
-def test_steps_text_documents_seven_steps_for_first_join() -> None:
-    """``meter_first_join`` 人读说明 7 步（含复位 + 查档）；复位步写明「复位成立 ≠ 链路已恢复」。"""
+def test_steps_text_documents_six_steps_for_first_join() -> None:
+    """``meter_first_join`` 人读说明 6 段（复位 + 引用①② + 绑表 + 引用③×2）。"""
     case = load_case(FIRST_JOIN)
-    assert [step.no for step in case.steps] == list(range(1, 8))
-    reset, archive, query, nwk, addr, energy, voltage = case.steps
+    assert [step.no for step in case.steps] == list(range(1, 7))
+    reset, archive, nwk, addr, energy, voltage = case.steps
 
     assert "复位" in reset.do and "重启指纹" in reset.expect
     assert "十几分钟" in reset.do, (
         "复位步要写明真机教训：复位后链路恢复要十几分钟量级（D9-1 的实测依据）"
     )
-    assert "写入确认" in archive.expect
-    assert "10H-F2" in query.do, "查档步必备（0044 §8.1 第1条）"
-    assert "10H-F21" in nwk.do and "残留" in nwk.expect, (
-        "组网步必须写明「拓扑立刻通过 ≠ 链路可用」（CCO 节点计数残留）"
+    assert "archive_ready" in archive.do
+    assert "nwk_onnet" in nwk.do and "残留" in nwk.expect, (
+        "组网段必须写明「拓扑立刻通过 ≠ 链路可用」（CCO 节点计数残留）"
     )
     assert "13H" in addr.do and "180s" in addr.do, (
         "绑表步等待预算 180s 写死在本流程（复位后链路恢复分钟级）"
     )
     assert "正向有功总电能" in energy.do and "数值可解" in energy.expect
-    assert "A 相电压" in voltage.do and "数值可解" in voltage.expect
+    assert "A 相电压" in voltage.do
 
     assert set(JOIN_TAGS) <= set(case.tags), case.tags
-    # 144 极简口径：动作链不再进 title，改由 description 承载（建档=档案下发动作）
     for action in ("复位", "组网", "绑表", "抄表"):
         assert action in case.description, "描述要能一眼看出动作：缺 %r" % action
     assert "建档" in case.description, "建档（档案下发）要出现在描述里"
@@ -662,44 +649,51 @@ def test_case_json_still_carries_no_frame_hex(file_name: str) -> None:
 
 @pytest.mark.parametrize("case_id", [DAILY, FIRST_JOIN])
 def test_planner_yields_steps_in_declared_order(case_id: str) -> None:
-    step_ids, block_order = structure(case_id)
+    step_ids, refs, block_order = structure(case_id)
     specs = block_specs()
     planned = plan(load_case(case_id), FactsContext(probe=all_yes), block_specs=specs)
     assert [item.step_id for item in planned] == step_ids
-    assert [item.block_id for item in planned] == block_order
+    assert [item.procedure_id for item in planned if item.procedure_id] == refs
+    assert [item.block_id for item in planned if not item.procedure_id] == block_order
     assert all(item.runnable for item in planned)
 
 
 @pytest.mark.parametrize("case_id", [DAILY, FIRST_JOIN])
-def test_planner_yields_two_read_645_steps_with_own_params(case_id: str) -> None:
+def test_planner_yields_two_read_refs_with_own_params(case_id: str) -> None:
+    """同一零碎被引用两次，引用参数（di）互不污染；块声明只写一份默认 di。"""
     specs = block_specs()
     planned = plan(load_case(case_id), FactsContext(probe=all_yes), block_specs=specs)
+    read_refs = [item for item in planned if item.procedure_id == "meter_read_single"]
+    assert [item.params.get("di") for item in read_refs] == [ENERGY_DI, VOLTAGE_DI]
 
-    ctx = RunContext(run_id="r", block_specs=specs)
+    # 零碎③自身声明层只写一份默认 di（00010000）；引用层各自覆盖
+    frag = load_case("meter_read_single")
+    frag_planned = plan(frag, FactsContext(probe=all_yes), block_specs=specs)
     read_spec = specs["meter.read_645"]
-    energy, voltage = planned[read_slice(case_id)]
-    s_energy = effective_params(read_spec, energy, ctx)
-    s_voltage = effective_params(read_spec, voltage, ctx)
-    # 0044 §8.1 第4条：期望值不再进块参数（判据在步骤 expect），只按 DI 区分两步
-    assert (s_energy["di"], s_voltage["di"]) == (ENERGY_DI, VOLTAGE_DI)
-    # 同一块声明只写一份 di，两步各自覆盖，互不污染
+    ctx = RunContext(run_id="r", block_specs=specs)
+    assert effective_params(read_spec, frag_planned[0], ctx)["di"] == ENERGY_DI
     assert read_spec.action["params"]["di"] == ENERGY_DI
 
 
 def test_step_params_override_does_not_leak_across_same_block_steps() -> None:
-    """``ctx.step_params``（D3-2 第 3 层）只改指定步骤，另一步保持原样。"""
+    """``ctx.step_params``（D3-2 第 3 层）只改指定步骤，同块另一步保持原样。
+
+    REQS-0059 后流程里同块多步的场景收进了 ``archive_multi``（同块两次实例化、
+    各带不同表地址），参数不污染的口径在这里继续锁死。
+    """
     specs = block_specs()
-    planned = plan(load_case(DAILY), FactsContext(probe=all_yes), block_specs=specs)
+    planned = plan(load_case("archive_multi"), FactsContext(probe=all_yes), block_specs=specs)
+    assert len(planned) == 2
+    first, second = planned
     ctx = RunContext(run_id="r", block_specs=specs)
-    ctx.step_params["s5"] = {"di": "02020100"}
-    read_spec = specs["meter.read_645"]
-    s4 = effective_params(read_spec, planned[4], ctx)
-    s5 = effective_params(read_spec, planned[5], ctx)
-    assert (s4["di"], s5["di"]) == (ENERGY_DI, "02020100")
+    ctx.step_params[second.step_id] = {"meter_addr": "000000000033"}
+    add_spec = specs["archive.add"]
+    assert effective_params(add_spec, first, ctx)["meter_addr"] == "000000000011"
+    assert effective_params(add_spec, second, ctx)["meter_addr"] == "000000000033"
     # run 级 --params 仍是最高层，但它是按块广播（两步同时变），不用于「只改一步」
-    ctx.block_params["meter.read_645"] = {"di": "000000000000"}
-    assert effective_params(read_spec, planned[4], ctx)["di"] == "000000000000"
-    assert effective_params(read_spec, planned[5], ctx)["di"] == "000000000000"
+    ctx.block_params["archive.add"] = {"meter_addr": "000000000000"}
+    assert effective_params(add_spec, first, ctx)["meter_addr"] == "000000000000"
+    assert effective_params(add_spec, second, ctx)["meter_addr"] == "000000000000"
 
 
 # --------------------------------------------------------------------------- #
@@ -709,27 +703,39 @@ def test_step_params_override_does_not_leak_across_same_block_steps() -> None:
 
 @pytest.mark.parametrize("case_id", [DAILY, FIRST_JOIN])
 def test_full_case_passes_and_reads_both_numbers(case_id: str, stub_non_meter_blocks) -> None:  # noqa: ANN001
-    step_ids, block_order = structure(case_id)
+    step_ids, refs, _block_order = structure(case_id)
     simcon, sent = fake_bench()
     result = run_case(case_id, simcon)
 
     assert result.verdict == "pass", result.to_dict()
     assert [record.step_id for record in result.blocks] == step_ids
-    assert [record.block_id for record in result.blocks] == block_order
+    # 引用步的记录名 = 被引用零碎 id；内联绑表步 = 块 id
+    ref_names = [record.block_id for record in result.blocks if record.sub_result is not None]
+    assert ref_names == refs, (ref_names, refs)
+    assert [record.block_id for record in result.blocks if record.sub_result is None] == (
+        _block_order
+    )
     assert [record.state for record in result.blocks] == [BLOCK_PASS] * len(step_ids)
+    # 每个引用步都带完整子结果（REQS-0059：零碎单列 + 流程聚合两份都有）
+    for record in result.blocks:
+        if record.sub_result is not None:
+            assert record.sub_title, record.step_id
+            assert record.sub_result.verdict == "pass"
     # 表侧三步真的发了三帧不同的内嵌 645 请求（13H / 11H 电能 / 11H 电压）
     assert simcon.sent == [sent["addr"], sent["energy"], sent["voltage"]]
     assert simcon.sent[0] != simcon.sent[1] != simcon.sent[2]
-    # 三步都显式给了 expect_timeout → 块**不再查 03H-F7**（省掉一次 26s 级的前置查询）
+    # 内联绑表 + 零碎③的读步都显式给了 expect_timeout → 块不再查 03H-F7
     assert simcon.timeout_queries == 0, (
-        "用例已显式钉 expect_timeout=15s，块不该再去查 03H-F7 取 t（实测 %d 次）"
+        "绑表步与零碎③已显式钉 expect_timeout=15s，块不该再去查 03H-F7 取 t（实测 %d 次）"
         % simcon.timeout_queries
     )
-    # 观测值进观测（REQS-0044：块报观测；数值真值不比对，只报解出多少）
-    assert "1234.56 kWh" in (result.blocks[-2].observation or result.blocks[-2]).detail
-    assert "220.1 V" in (result.blocks[-1].observation or result.blocks[-1]).detail
-    # 抄表步带结构化观测（observation），且四项判据字段齐全
-    meter_obs = result.blocks[-1].observation
+    # 观测值进子结果（零碎③）：数值真值不比对，只报解出多少（观测 detail 优先）
+    energy_read = result.blocks[-2].sub_result.blocks[-1]
+    voltage_read = result.blocks[-1].sub_result.blocks[-1]
+    assert "1234.56 kWh" in (energy_read.observation or energy_read).detail
+    assert "220.1 V" in (voltage_read.observation or voltage_read).detail
+    # 抄表子步带结构化观测，且四项判据字段齐全
+    meter_obs = voltage_read.observation
     assert meter_obs is not None and meter_obs.complete
     for field in ("CS合法", "异常应答", "DI回显", "数值"):
         assert field in meter_obs.values, (field, meter_obs.values)
@@ -737,44 +743,43 @@ def test_full_case_passes_and_reads_both_numbers(case_id: str, stub_non_meter_bl
 
 @pytest.mark.parametrize("case_id", [DAILY, FIRST_JOIN])
 def test_voltage_value_drift_still_passes_but_value_is_observed(case_id: str, stub_non_meter_blocks) -> None:  # noqa: ANN001
-    """数值漂移不再判负（REQS-0044 §8.1 第4条：只验「有值且可解」，不校验数值真值）。
-
-    覆盖行为说明（D7-1）：旧测试 ``test_voltage_value_mismatch_is_fail_not_pass`` 删除 ——
-    它锁的是「块内比对 220.1 真值」的旧判据；新口径下 219.2 V 是**如实观测**，
-    步骤仍 pass（数值可解即成立），数值记录在观测里供事后核对。
-    """
+    """数值漂移不再判负（REQS-0044 §8.1 第4条）：219.2 V 是如实观测，步骤仍 pass。"""
     simcon, _sent = fake_bench(voltage_digits="2192")  # 219.2 V ≠ 220.1 V
     result = run_case(case_id, simcon)
     assert result.verdict == "pass", result.to_dict()
-    voltage = result.blocks[-1]
-    assert voltage.state == BLOCK_PASS, voltage.detail
-    assert voltage.observation is not None
-    assert voltage.observation.values.get("数值") == 219.2, voltage.observation.values
+    voltage_ref = result.blocks[-1]
+    assert voltage_ref.state == BLOCK_PASS, voltage_ref.detail
+    read_rec = voltage_ref.sub_result.blocks[-1]
+    assert read_rec.state == BLOCK_PASS, read_rec.detail
+    assert read_rec.observation is not None
+    assert read_rec.observation.values.get("数值") == 219.2, read_rec.observation.values
 
 
-@pytest.mark.parametrize("case_id", [DAILY, FIRST_JOIN])
-def test_explicit_expected_value_still_fails_on_mismatch(case_id: str, stub_non_meter_blocks) -> None:
-    """显式给期望值才比对（0044 §8.1 第4条后半）：把电压步的 expect 换成 eq 数值=220.1。"""
+def test_explicit_expected_value_still_fails_on_mismatch(stub_non_meter_blocks) -> None:  # noqa: ANN001
+    """显式给期望值才比对（0044 §8.1 第4条后半）：零碎③读步换成 eq 数值=220.1 仍判负。
+
+    REQS-0059：判据单一事实源在零碎③，显式比对实验直接在零碎③上做。
+    """
     import copy
 
-    case = copy.deepcopy(load_case(case_id))
-    voltage_step = case.plan[-1]
-    assert voltage_step.block == "meter.read_645"
-    voltage_step.expect = [
+    case = copy.deepcopy(load_case("meter_read_single"))
+    read_step = case.plan[0]
+    read_step.params["di"] = VOLTAGE_DI
+    read_step.expect = [
         {"op": "complete"},
         {"op": "eq", "field": "数值", "value": 220.1},
     ]
     simcon, _sent = fake_bench(voltage_digits="2192")  # 219.2 V ≠ 220.1 V
     ctx = RunContext(
-        run_id="run-explicit-%s" % case_id,
+        run_id="run-explicit-frag",
         facts_ctx=FactsContext(probe=all_yes),
         block_specs=block_specs(),
         extras={"simcon": simcon},
     )
     result = execute_case(case, ctx)
-    voltage = result.blocks[-1]
-    assert voltage.state == BLOCK_FAIL, voltage.detail
-    assert "220.1" in voltage.detail and "219.2" in voltage.detail
+    read_rec = result.blocks[-1]
+    assert read_rec.state == BLOCK_FAIL, read_rec.detail
+    assert "220.1" in read_rec.detail and "219.2" in read_rec.detail
 
 
 @pytest.mark.parametrize("case_id", [DAILY, FIRST_JOIN])
@@ -785,34 +790,30 @@ def test_voltage_di_echo_mismatch_is_fail(case_id: str, stub_non_meter_blocks) -
         read_reply_645(BENCH_ADDR, ENERGY_DI, "00123456")
     )
     result = run_case(case_id, simcon)
-    voltage = result.blocks[-1]
-    assert voltage.state == BLOCK_FAIL, voltage.detail
-    # 0044：块层的原始观测搬进了 observation.detail（判据描述在步骤 detail 里）
-    assert voltage.observation is not None
-    assert "未回显 DI" in voltage.observation.detail and VOLTAGE_DI in voltage.observation.detail
+    voltage_ref = result.blocks[-1]
+    assert voltage_ref.state == BLOCK_FAIL, voltage_ref.detail
+    read_rec = voltage_ref.sub_result.blocks[-1]
+    assert read_rec.observation is not None
+    assert "未回显 DI" in read_rec.observation.detail and VOLTAGE_DI in read_rec.observation.detail
 
 
 @pytest.mark.parametrize("case_id", [DAILY, FIRST_JOIN])
 def test_on_fail_stop_skips_downstream_steps(case_id: str, stub_non_meter_blocks) -> None:  # noqa: ANN001
-    """每步显式 ``on_fail="stop"``：电能步失败后，电压步记 skipped 而不是照跑。
-
-    覆盖行为说明（D7-1）：触发失败的手段从「数值 1234.57≠1234.56」改为「从站异常应答」
-    —— 数值真值已不比对（0044 §8.1 第4条），异常应答是 expect 明确判负的观测
-    （eq 异常应答=false 不成立）。
-    """
+    """电能引用步失败后，电压引用步记 skipped 而不是照跑（on_fail=stop 连带跳过）。"""
     simcon, sent = fake_bench()
     # 电能步回「从站异常应答」（控制码 D6=1：0x91 | 0x40 = 0xD1）
     body = bytes([0x68]) + meter_addr_wire(BENCH_ADDR) + bytes([0x68, 0x91 | 0x40, 0x01, 0x33])
     exception_reply = (body + bytes([sum(body) & 0xFF, 0x16])).hex().upper()
     simcon.replies[sent["energy"]] = up_frame_with(exception_reply)
     result = run_case(case_id, simcon)
-    energy = result.blocks[-2]
-    voltage = result.blocks[-1]
-    assert energy.state == BLOCK_FAIL, energy.detail
-    assert energy.observation is not None and energy.observation.values.get("异常应答") is True
-    assert voltage.state == BLOCK_SKIPPED, voltage.detail
+    energy_ref = result.blocks[-2]
+    voltage_ref = result.blocks[-1]
+    assert energy_ref.state == BLOCK_FAIL, energy_ref.detail
+    read_rec = energy_ref.sub_result.blocks[-1]
+    assert read_rec.observation is not None and read_rec.observation.values.get("异常应答") is True
+    assert voltage_ref.state == BLOCK_SKIPPED, voltage_ref.detail
     # 跳过原因要点名「前序哪一步非 pass」+ 明说下游跳过
-    assert energy.step_id in voltage.detail and "下游跳过" in voltage.detail
+    assert energy_ref.step_id in voltage_ref.detail and "下游跳过" in voltage_ref.detail
 
 
 def test_empty_data_unit_on_uplink_is_fail_with_reason() -> None:

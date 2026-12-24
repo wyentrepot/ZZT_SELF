@@ -637,6 +637,41 @@ def test_list_cases_reads_flat_category_form(client):
     assert [item["id"] for item in by_domain["cases"]] == ["case_flat"]
 
 
+def test_tolerated_case_cannot_bypass_reference_gates(tmp_path, fake_root):
+    """REQS-0059 盲测发现的绕过口：带未来字段的坏声明经容忍通道补回后，引用门禁必须补跑。
+
+    坏声明带旧字段 ``usage``（容忍名单内）且零碎先后边界违规（先引用要求前置的
+    零碎 B、后引用前置 A）。修复前 ``bundle.problems == []``：主加载期的跨用例门禁
+    只在它缺字段时跑过，补回后没人再查，web 运行入口只看 problems 会放行；
+    修复后必须点名边界。用例仍列得出（容忍口径不变），但 run 入口会被 problems 拦住。
+    """
+    _write_json(fake_root / "cases" / "frag_a.json", {
+        "id": "frag_a", "title": "零碎A（前置）",
+        "steps": [{"no": 1, "do": "x", "expect": "y"}],
+        "plan": [{"id": "s1", "block": "fake.ok", "on_fail": "stop", "expect": []}],
+    })
+    _write_json(fake_root / "cases" / "frag_b.json", {
+        "id": "frag_b", "title": "零碎B（要求A在前）",
+        "steps": [{"no": 1, "do": "x", "expect": "y"}],
+        "requires_before": ["frag_a"],
+        "plan": [{"id": "s1", "block": "fake.ok", "on_fail": "stop", "expect": []}],
+    })
+    _write_json(fake_root / "cases" / "flow_bad.json", {
+        "id": "flow_bad", "title": "坏流程（带旧字段 + 边界违规）",
+        "steps": [{"no": 1, "do": "x", "expect": "y"}],
+        "usage": "common",
+        "plan": [
+            {"id": "r1", "procedure": "frag_b", "on_fail": "stop"},
+            {"id": "r2", "procedure": "frag_a", "on_fail": "stop"},
+        ],
+    })
+    service = CasesService(tmp_path / "storage", data_dir=fake_root, register_domain=False)
+    bundle = service.bundle()
+    assert "flow_bad" in {spec.id for spec in bundle.cases}, "容忍通道仍应列出该用例"
+    boundary = [p for p in bundle.problems if "零碎先后边界" in p and "flow_bad" in p]
+    assert boundary, bundle.problems
+
+
 def test_list_cases_sort_by_usage_then_name(client):
     """缺省按常用度降序（common → normal → 未分类），``sort=name`` 按标题。"""
     data = client.get("/api/cases").json()

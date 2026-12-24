@@ -1,0 +1,66 @@
+{
+  "id": "meter_read_single_698",
+  "title": "单表抄读（698）",
+  "description": "零碎用例③的 698 变体：透传 698 读取请求类 05；698 判据单一事实源（OAD 可被引用参数覆盖）",
+  "kind": "regression",
+  "category": {
+    "usage": "rare",
+    "domain": "CCO",
+    "scene": "抄表",
+    "region": "国网通用"
+  },
+  "protocols": [
+    "1376.2",
+    "698.45"
+  ],
+  "steps": [
+    {
+      "no": 1,
+      "do": "下发 698 读取请求类 05（02H-F1，OAD 默认 20000201，单次等待预算 600s——698 场景复位后链路恢复分钟级）",
+      "expect": "收到内层 698 应答：帧格式合法（HCS/FCS 校验）+ 应答为 GET-Response + OAD 回显 + 数值有值且可解（不比对数值真值，0044 §8.1 第4条）；等满预算无应答 → 说不清"
+    }
+  ],
+  "needs": [
+    "bench.simcon_online"
+  ],
+  "requires_before": [
+    "nwk_onnet"
+  ],
+  "plan": [
+    {
+      "id": "s1",
+      "block": "meter.read_698",
+      "params": {
+        "oad": "20000201",
+        "wait_s": 600
+      },
+      "on_fail": "stop",
+      "expect": [
+        {
+          "op": "complete"
+        },
+        {
+          "op": "eq",
+          "field": "帧格式合法",
+          "value": true
+        },
+        {
+          "op": "eq",
+          "field": "OAD回显",
+          "value": true
+        },
+        {
+          "op": "has_value",
+          "field": "数值"
+        }
+      ],
+      "note": "698 抄读判据单一事实源（REQS-0059）：判据出处 CASE-BACKLOG §F0 第5节路径 1 冒烟档（123 台账 行 35 步骤 11 起「CCO 端正确返回 698 数据」）；等待预算 600s 写死本步（复位恢复量级给足）；OAD 可被流程引用参数覆盖"
+    }
+  ],
+  "asserts": [],
+  "tags": [
+    "meter",
+    "698",
+    "fragment"
+  ]
+}

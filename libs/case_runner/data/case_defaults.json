@@ -5,5 +5,22 @@
     "simeter": "simeter",
     "sta": "sta-main"
   },
-  "_note": "出厂默认值（0042 D2-2）。现场可改 config/case_defaults.json 覆盖；声明里的 meter_addr=null 表示取这里的值。"
+  "sta_protocol": "645",
+  "archive_pool": [],
+  "bench_sta_count": 1,
+  "_param_groups": {
+    "bench_sta_group": {
+      "keys": ["meter_addr", "sta_protocol", "mapping_id"],
+      "note": "在架 STA 组（REQS-0059）：所有判据挂这里——抄表/绑表/组网门槛只认在架 STA"
+    },
+    "archive_pool_group": {
+      "keys": ["archive_pool"],
+      "note": "档案池组（REQS-0059）：账面 STA 地址清单，只供建档与压力类用例引用；账面 STA 不接表、不可达，不进组网/抄读判据"
+    },
+    "bench_const_group": {
+      "keys": ["bench_sta_count"],
+      "note": "台架常量（REQS-0059）：在架 STA 数——组网门槛按它算，与档案条数门槛严格分开"
+    }
+  },
+  "_note": "出厂默认值（0042 D2-2）+ 共享参数两组（REQS-0059 先立机制：组与成员的声明口径，消费方随档案池需求接入）。现场可改 config/case_defaults.json 覆盖；声明里的 meter_addr=null 表示取这里的值。"
 }

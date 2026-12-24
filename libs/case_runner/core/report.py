@@ -112,6 +112,18 @@ BLOCK_ACTIONS: dict[str, str] = {
     "sta.meter_protocol": "表口协议态判读",
 }
 
+#: 零碎用例 id → 业务动作（REQS-0059 用例引用用例：流程步骤引用零碎时，
+#: 记录的 ``block_id`` 落的是被引用用例的 id）。与 :data:`BLOCK_ACTIONS` 分开维护：
+#: 块表与 ``data/blocks`` 一一对应（有测试钉死），零碎表与「被引用的用例 id」对应。
+PROCEDURE_ACTIONS: dict[str, str] = {
+    "archive_ready": "档案下发与查档",
+    "nwk_onnet": "单表组网",
+    "nwk_join": "组网（含建档）",
+    "meter_read_single": "单表抄读",
+    "meter_read_single_698": "单表抄读（698）",
+    "meter_read_batch": "并发抄读",
+}
+
 #: 短语里用的**短动作**（长的业务动作带说明括注，放进「组网超时」这种短语里太啰嗦）
 #: 由 :func:`_short_action` 从 ``BLOCK_ACTIONS`` 按「（」截断派生，不另立一份表。
 
@@ -285,11 +297,16 @@ def scrub_block_ids(text: Any) -> str:
 
 
 def action_label(block_id: str) -> str:
-    """块 id → 业务动作；未知块返回 ``""``（**绝不**回显块 id）。"""
+    """块 / 零碎用例 id → 业务动作；未知 id 返回 ``""``（**绝不**回显 id）。
+
+    先查块表（``data/blocks`` 一一对应），再查零碎用例表（REQS-0059：
+    流程引用零碎时记录的 id 是用例 id）。
+    """
 
     if not isinstance(block_id, str):
         return ""
-    return BLOCK_ACTIONS.get(block_id.strip(), "")
+    key = block_id.strip()
+    return BLOCK_ACTIONS.get(key, "") or PROCEDURE_ACTIONS.get(key, "")
 
 
 def _short_action(block_id: str) -> str:
@@ -538,6 +555,23 @@ def classify_failure(block_record: Mapping[str, Any]) -> str:
     record = _as_mapping(block_record)
     if not record:
         return _unclear_phrase(FALLBACK_ACTION, "")
+
+    # 引用用例的步骤（REQS-0059）：原因取被引用零碎用例自己的摘要
+    # （递归 summarize_case，业务语言、无块 id），格式「<零碎名>：<子原因>」。
+    sub = record.get("sub_case")
+    if isinstance(sub, Mapping):
+        sub = _as_mapping(sub)
+        title = _short_title(sub.get("title")) or FALLBACK_ACTION
+        sub_reason = summarize_case(sub).get("reason") or ""
+        state = _state_of(record)
+        # 子摘要自带「台架不具备：/说不清：」前缀时摘掉，统一由本层按本步状态加前缀
+        if sub_reason.startswith(("台架不具备：", "说不清：")):
+            sub_reason = sub_reason.split("：", 1)[1]
+        if state == BLOCK_SKIPPED:
+            return "台架不具备：%s：%s" % (title, sub_reason or "台架不具备前置")
+        if state == BLOCK_UNKNOWN:
+            return "说不清：%s：%s" % (title, sub_reason or "没有拿到可判定的结论")
+        return "%s：%s" % (title, sub_reason or "判据不成立")
 
     block_id = str(record.get("block_id") or record.get("block") or "").strip()
     action = _short_action(block_id) or FALLBACK_ACTION

@@ -1,0 +1,54 @@
+{
+  "id": "nwk_onnet",
+  "title": "单表组网判定",
+  "description": "零碎用例②：纯组网判定——查在网节点确认 STA 在网（不含建档，建档归零碎①档案下发；被流程引用时要求档案下发在前）",
+  "kind": "regression",
+  "category": {
+    "usage": "common",
+    "domain": "CCO",
+    "scene": "组网",
+    "region": "国网通用"
+  },
+  "protocols": [
+    "1376.2"
+  ],
+  "steps": [
+    {
+      "no": 1,
+      "do": "周期性查询网络拓扑（10H-F21）直到入网达标或等满预算 300 秒（等待期只发只读查询）",
+      "expect": "在网从节点数 ≥ 门槛（按台架常量在架 STA 数算）且观测翻页取全 → STA 在网成立；等满仍明确不足 → 判不成立；档案数=0 或取不到 → 说不清"
+    }
+  ],
+  "needs": [
+    "bench.simcon_online"
+  ],
+  "requires_before": [
+    "archive_ready"
+  ],
+  "plan": [
+    {
+      "id": "s1",
+      "block": "nwk.topology",
+      "params": {
+        "wait_s": 300
+      },
+      "on_fail": "stop",
+      "expect": [
+        {
+          "op": "complete"
+        },
+        {
+          "op": "ge_field",
+          "field": "在网从节点数",
+          "value": "门槛"
+        }
+      ],
+      "note": "纯组网判定（REQS-0059 零碎②）：判据单一事实源，流程引用本用例即继承本判据；等待预算 300s 写死（0044 §8.1 第3条），预算不同的流程用引用参数 wait_s 覆盖"
+    }
+  ],
+  "asserts": [],
+  "tags": [
+    "nwk",
+    "fragment"
+  ]
+}
