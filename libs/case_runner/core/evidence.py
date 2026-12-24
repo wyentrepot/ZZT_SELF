@@ -278,6 +278,7 @@ code,.hex{font:12px/1.4 ui-monospace,Consolas,monospace;word-break:break-all}
 .dir-tx{color:#177245;font-weight:600}.dir-rx{color:#b35c00;font-weight:600}
 details{margin:4px 0}summary{cursor:pointer;color:#2c5fb3;font-size:12px}
 .kv{margin:2px 0}.kv b{color:#51606f;font-weight:600}
+tr.subrow td{color:#7a8694;font-size:11px;background:#fbfcfd}
 .obs{background:#f8fafc;border-left:3px solid #c9d4e0;padding:6px 10px;margin:6px 0;font-size:12px}
 """
 
@@ -391,9 +392,27 @@ def render_html(document: Mapping[str, Any]) -> str:
         for k, v in bench_facts.items()
     ) or "<div class='kv muted'>未启用预检</div>"
     case_sections: list[str] = []
-    for case in _iter_case_dicts(document):
+    summary_rows: list[str] = []
+    cases = [c for c in (document.get("cases") or document.get("results") or []) if isinstance(c, dict)]
+    for case in cases:
         verdict_c = str(case.get("verdict") or "")
         title = str(case.get("title") or case.get("case_id") or "")
+        dur_c = case.get("duration_s") or case.get("duration_seconds") or 0
+        # 总表：测试项 / 流程名 → 结果（用户口径：先看结论一览，再下钻证据）
+        summary_rows.append(
+            "<tr><td>%s</td><td>%s</td><td>%.1fs</td></tr>"
+            % (html.escape(title), _badge(verdict_c), float(dur_c or 0))
+        )
+        # 被引用零碎单独成行（缩进挂在本流程名下，结论一目了然）
+        for block in case.get("blocks") or []:
+            sub = block.get("sub_case") if isinstance(block, dict) else None
+            if not isinstance(sub, dict):
+                continue
+            sub_title = str(sub.get("title") or sub.get("case_id") or "")
+            summary_rows.append(
+                "<tr class='subrow'><td>└ %s</td><td>%s</td><td>—</td></tr>"
+                % (html.escape("零碎 " + sub_title), _badge(str(sub.get("verdict") or "")))
+            )
         blocks_html = "".join(_render_block(b) for b in (case.get("blocks") or []) if isinstance(b, dict))
         case_sections.append(
             "<div class='card'><h2>%s　%s</h2>%s</div>"
@@ -401,11 +420,18 @@ def render_html(document: Mapping[str, Any]) -> str:
         )
     if not case_sections:
         case_sections.append("<p class='muted'>文档里没有用例明细。</p>")
+    summary_html = (
+        "<div class='card'><h2>测试项一览</h2>"
+        "<table><tr><th>测试项 / 流程</th><th>结果</th><th>耗时</th></tr>"
+        + "".join(summary_rows) + "</table></div>"
+        if summary_rows else ""
+    )
     return (
         "<!doctype html><html lang='zh'><head><meta charset='utf-8'>"
         "<title>运行证据报告 %s</title><style>%s</style></head><body><div class='wrap'>"
         "<h1>运行证据报告　%s　%s</h1>"
         "<p class='muted'>run_id：%s　起 %s　止 %s　耗时 %.1fs</p>"
+        "%s"
         "<div class='card'><h2>台架快照</h2>%s</div>"
         "%s"
         "<p class='muted'>REQS-0060 · 本报告由脚本在落盘时自动生成，帧取自模拟集中器帧日志，判定与解析零人工参与。</p>"
@@ -419,6 +445,7 @@ def render_html(document: Mapping[str, Any]) -> str:
         html.escape(started),
         html.escape(finished),
         float(duration or 0),
+        summary_html,
         bench_html,
         "".join(case_sections),
     )

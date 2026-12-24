@@ -195,6 +195,7 @@ def test_html_report_is_self_contained_and_escaped(tmp_path):
     assert out is not None and out.is_file()
     html = out.read_text(encoding="utf-8")
     assert html.startswith("<!doctype html>")
+    assert "测试项一览" in html and "抄表日常流程测试" in html
     assert "抄表日常流程测试" in html and "badge pass" in html
     assert "6810" in html and "长度L" in html          # 帧 hex + 解析字段都在
     assert "123456789012" in html                      # 参数 / 观测都在
