@@ -1954,8 +1954,6 @@
         ("case_runs/" + String(run.run_id || "") + "/");
       dir.title = "证据落盘位置";
     }
-    // REQS-0060：结果视图同样内嵌证据报告（有报告文件才展开；旧 run 自动隐藏）
-    showRunEvidenceReport(String(run.run_id || ""));
     var meta = $("res-meta");
     if (meta) {
       var seconds = num(run.duration_seconds) || num(run.duration_s);
@@ -2322,17 +2320,6 @@
         if (src) window.open(src, "_blank");
       };
     }
-    if ($("btn-res-evidence-hide")) {
-      $("btn-res-evidence-hide").onclick = function () {
-        if ($("res-evidence")) $("res-evidence").hidden = true;
-      };
-    }
-    if ($("btn-res-evidence-external")) {
-      $("btn-res-evidence-external").onclick = function () {
-        var frame = $("res-evidence") ? $("res-evidence").querySelector("iframe") : null;
-        if (frame && frame.src && frame.src !== "about:blank") window.open(frame.src, "_blank");
-      };
-    }
     if ($("q")) {
       $("q").oninput = function () {
         S.filters.q = this.value;
@@ -2450,7 +2437,8 @@
     }
     if ($("btn-load-run")) {
       $("btn-load-run").onclick = function () {
-        loadRun($("run-id-input") ? $("run-id-input").value : "");
+        // REQS-0060 用户口径：查看结果 = 直接新开浏览器页看证据报告（2026-12-24）
+        showRunEvidenceReport($("run-id-input") ? $("run-id-input").value : "");
       };
     }
     if ($("run-id-input")) {
@@ -2504,17 +2492,14 @@
   }
 
   function showRunEvidenceReport(runId) {
-    var wrap = $("res-evidence");
-    if (!wrap || !runId) { if (wrap) wrap.hidden = true; return; }
+    // 「查看结果」用户口径：直接新开浏览器页看报告，不做内嵌（2026-12-24 反馈别扭）。
+    // 先探测报告在不在：旧 run 无报告时如实提示，不开一个 404 页。
+    if (!runId) { toast("先在输入框填 run_id，或从跑完的任务面板进"); return; }
     var url = "/api/cases/runs/" + encodeURIComponent(runId) + "/report";
     fetch(url).then(function (resp) {
-      if (!resp.ok) { wrap.hidden = true; return; }
-      var frame = wrap.querySelector("iframe");
-      if (frame) frame.src = url;
-      var hint = $("res-evidence-hint");
-      if (hint) hint.textContent = "run_id：" + runId;
-      wrap.hidden = false;
-    }).catch(function () { wrap.hidden = true; });
+      if (!resp.ok) { toast("该 run 没有证据报告（旧 run 或生成失败），先看结果视图"); return; }
+      window.open(url, "_blank");
+    }).catch(function () { toast("证据报告服务不可达"); });
   }
 
   // ---------- 启动 ----------
