@@ -48,11 +48,32 @@ from case_runner.cli import blocked_outcome, skipped_outcome
 from case_runner.core.models import CaseSpec
 from case_runner.core.registry import has_block, has_fact, register_block, register_fact
 from workbench.cases_api import (
+    BlockResultView,
     CaseRunView,
     CasesService,
     create_cases_router,
     resolve_job_base_url,
 )
+
+
+def test_block_result_view_passes_through_sub_case_and_frames():
+    """REQS-0059×0060 交叉契约：读模型必须原样透传零碎单列与帧证据。
+
+    2026-12-24 实测踩过：BlockResultView 没声明 sub_case，pydantic 静默丢弃，
+    网页落盘的结果文档里子运行四态与帧证据整段消失。
+    """
+    payload = {
+        "block_id": "s_ref1", "state": "pass", "outcome": "pass",
+        "started_at_epoch": 1.0, "finished_at_epoch": 2.0, "duration_s": 1.0,
+        "frames": [{"ts": "t", "dir": "tx", "frame_hex": "68...16"}],
+        "sub_case": {"case_id": "nwk_onnet", "verdict": "pass", "blocks": []},
+    }
+    view = BlockResultView.model_validate(payload)
+    assert view.sub_case is not None and view.sub_case["case_id"] == "nwk_onnet"
+    assert view.frames and view.frames[0]["frame_hex"].startswith("68")
+    dumped = view.model_dump(mode="json", by_alias=True)
+    assert dumped["sub_case"]["case_id"] == "nwk_onnet"
+    assert dumped["frames"]
 
 # --------------------------------------------------------------------------- #
 # 假声明：块 / 事实 / 用例 / 方案

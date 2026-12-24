@@ -362,6 +362,9 @@ class BlockResultView(BaseModel):
     frames: list[dict[str, Any]] = Field(default_factory=list)
     frames_truncated: bool = False
     frames_total: int = 0
+    #: REQS-0059 零碎单列：引用步骤嵌的被引用用例完整子结果（读模型原样透传，
+    #: 不透传会把子运行的四态与帧证据整段丢掉）。
+    sub_case: Optional[dict[str, Any]] = None
 
 
 class CaseRunView(BaseModel):

@@ -1366,7 +1366,9 @@ def _run_procedure_ref(
         stop_on_fail=ctx.stop_on_fail,
         extras=ctx.extras,
     )
+    ref_started = time.time()
     sub = execute_case(sub_spec, child)
+    ref_finished = time.time()
     state = OUTCOME_TO_BLOCK.get(sub.verdict, BLOCK_UNKNOWN)
     phrase = PROCEDURE_VERDICT_PHRASES.get(sub.verdict, "说不清")
     record = _record(
@@ -1380,6 +1382,8 @@ def _run_procedure_ref(
         on_fail=on_fail,
         params=snapshot,
     )
+    record.started_at = ref_started
+    record.finished_at = ref_finished
     record.sub_result = sub
     record.sub_title = sub_spec.title
     return record
