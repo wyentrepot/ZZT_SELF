@@ -107,6 +107,7 @@ from __future__ import annotations
 import contextvars
 import json
 import re
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Iterator, Mapping
@@ -661,6 +662,10 @@ class BlockRecord:
     #: （unknown → 说不清），整条用例会被下游的 skipped 抬成 ``blocked``（台架不具备），
     #: 方向直接带错 —— 2026-12-03 盲测实测：绑表无应答被判 blocked，子代理据此去重启串口桥。
     carried_skip: bool = False
+    #: 本步块执行体的起止时刻（epoch 秒；证据报告按这个窗口切交互帧）。
+    #: 0.0 = 没执行（连带跳过 / 块未注册），证据层对这种窗口不采帧。
+    started_at: float = 0.0
+    finished_at: float = 0.0
     #: 本步引用的零碎用例**整条执行结果**（REQS-0059 用例引用用例；非引用步骤恒 None）。
     #: 四态向上聚合：本步块态 = OUTCOME_TO_BLOCK[sub.verdict]，聚合规则一个字不改。
     sub_result: "CaseRunResult | None" = None
@@ -690,6 +695,22 @@ class BlockRecord:
             SELF_HEALED_KEY: [dict(item) for item in self.self_healed],
             # D4-4：本步的自动决策（全 run 聚合见 CaseRunResult.decisions）
             DECISIONS_KEY: [dict(item) for item in step_decisions(self)],
+            # REQS-0060：本步执行窗口（供证据层按窗口切帧）；没执行 = 空串 / 0
+            "started_at_epoch": self.started_at,
+            "finished_at_epoch": self.finished_at,
+            "started_at": (
+                time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(self.started_at))
+                + (".%03d" % (round(self.started_at * 1000) % 1000))
+                if self.started_at > 0
+                else ""
+            ),
+            "duration_s": (
+                round(self.finished_at - self.started_at, 3)
+                if self.started_at > 0 and self.finished_at >= self.started_at
+                else 0.0
+            ),
+            # 交互帧由证据层按窗口切好后回填（落盘前）；这里是占位，保持键稳定
+            "frames": [],
             "assertion_id": self.assertion.assertion_id if self.assertion else "",
             "message": self.assertion.message if self.assertion else self.detail,
         }
@@ -1206,9 +1227,11 @@ def _run_block(
     # 本步的自愈留痕收集器（§3.4 / SH-2）：块层（``blocks.common.with_self_heal``）
     # 往这里追加，块本身不用改一行就能把「抢占了谁」带进结果。
     heal_sink: list[dict[str, Any]] = []
+    started_at = time.time()
     try:
         with self_heal_sink(heal_sink):
             raw = fn(params, ctx)
+        finished_at = time.time()
     except Exception as exc:  # 块炸了 = 没通过，绝不当作 pass
         return _record(
             block_id,
@@ -1262,6 +1285,8 @@ def _run_block(
     return BlockRecord(
         block_id=block_id,
         state=state,
+        started_at=started_at,
+        finished_at=finished_at,
         detail=detail,
         facts=facts,
         assertion=assertion,

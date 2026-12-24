@@ -175,6 +175,7 @@ from case_runner.core.registry import (
     register_block,
     unregister_block,
 )
+from case_runner.core.evidence import attach_frames, evidence_logs_dir, write_html_report
 from case_runner.core.report import scrub_block_ids, summarize_case, summarize_run
 from case_runner.core.retention import DEFAULT_KEEP_RUNS, prune_runs
 from test_automation.models import AssertionResult
@@ -1617,15 +1618,25 @@ def build_result_document(
 def write_result_document(
     document: Mapping[str, Any], *, result_dir: Path, run_id: str, err: TextIO | None = None
 ) -> Path | None:
-    """落盘 ``<result_dir>/<run_id>/result.json``；**失败只 warning，不影响退出码**。"""
+    """落盘 ``<result_dir>/<run_id>/result.json``；**失败只 warning，不影响退出码**。
+
+    落盘前顺手做两件证据附加物（REQS-0060，失败只 warning）：
+    ① 按每步执行窗口从模拟集中器帧日志切帧回填 ``blocks[].frames``；
+    ② 同目录写 ``result.html``（自包含证据报告，网页可直接打开）。
+    """
     try:
         target = Path(result_dir) / run_id
         target.mkdir(parents=True, exist_ok=True)
+        try:
+            attach_frames(document, evidence_logs_dir(result_dir))
+        except Exception as exc:  # noqa: BLE001 - 证据是附加物
+            _print(err or sys.stderr, "⚠ 交互帧采集失败（不影响结论）：%s: %s" % (type(exc).__name__, exc))
         path = target / RESULT_FILENAME
         path.write_text(
             json.dumps(document, ensure_ascii=False, indent=2, default=str),
             encoding="utf-8",
         )
+        write_html_report(document, target)
         return path
     except Exception as exc:  # noqa: BLE001 - 证据是附加物，落盘失败不许改变结论
         _print(

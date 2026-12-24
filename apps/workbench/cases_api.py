@@ -80,6 +80,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from case_runner.blocks import loader as decl_loader
+from case_runner.core.evidence import attach_frames, evidence_logs_dir, write_html_report
 from case_runner.cli import (
     DEFAULT_RUN_TIMEOUT,
     PREFLIGHT_BUDGET_S,
@@ -165,6 +166,8 @@ BENCH_RUN_TIME_FACTS: frozenset[str] = frozenset({
 #: 运行结果落盘目录名（``<storage_dir>/case_runs/<run_id>/result.json``）
 RUNS_DIRNAME = "case_runs"
 RESULT_FILENAME = "result.json"
+#: REQS-0060：同目录的自包含证据报告（落盘时由脚本自动生成）。
+REPORT_HTML_FILENAME = "result.html"
 
 #: ``GET /api/cases/runs``（历史运行索引，REQS-0044 变更 4）：默认返回最近 10 轮、上限 50。
 #: 超界不回 422，直接夹取（只读列举端点，宁可得给少一点也不甩校验错误）。
@@ -351,6 +354,14 @@ class BlockResultView(BaseModel):
     #: 本步的**观测**（REQS-0044 §4.2）：``{values, complete, reason_code, detail}``；
     #: ``None`` = 本步走旧路径（块没报观测）。它不是结论，供证据/报告引用。
     observation: Optional[dict[str, Any]] = None
+    #: REQS-0060 证据报告：本步执行窗口 + 窗口内的关键交互帧（模拟集中器帧日志切片）。
+    started_at: str = ""
+    started_at_epoch: float = 0.0
+    finished_at_epoch: float = 0.0
+    duration_s: float = 0.0
+    frames: list[dict[str, Any]] = Field(default_factory=list)
+    frames_truncated: bool = False
+    frames_total: int = 0
 
 
 class CaseRunView(BaseModel):
@@ -2499,8 +2510,9 @@ class CasesService:
             # 「已结束但 pruned 还是空」的中间态（还得二次写盘才补得上）。
             self._prepare_run_dir(job)
             self._prune_evidence(job)
-            if job.state != JOB_FAILED:
-                job.state = JOB_DONE
+            # REQS-0060：先落盘、后置 done——「完成」必须意味着 result.json /
+            # result.html 已经可读，否则完成瞬间去读索引 / 证据会扑空（落盘含
+            # 交互帧采集，不再是无事发生的瞬时写）。
             try:
                 self._persist(job)
             except Exception as exc:  # noqa: BLE001 - 落盘失败不能把 job 变「成功」
@@ -2508,6 +2520,8 @@ class CasesService:
                 job.error = (job.error + "；" if job.error else "") + (
                     "结果落盘失败：%s: %s" % (type(exc).__name__, exc)
                 )
+            if job.state != JOB_FAILED:
+                job.state = JOB_DONE
             with self._lock:
                 if self._active == job.job_id:
                     self._active = ""
@@ -2698,15 +2712,26 @@ class CasesService:
 
     def _persist(self, job: _Job) -> None:
         """把终态结果写 ``<storage_dir>/case_runs/<run_id>/result.json``。"""
+        # REQS-0060：落盘先置终态——落盘文档里的 state 必须就是终态，否则
+        # 「done 后立刻读盘」会读到一份 state=running 的历史结果。
+        # blocked（RUN_BLOCKED）这类特殊终态原样保留，只把 queued/running 收口。
+        if job.state in (JOB_QUEUED, JOB_RUNNING):
+            job.state = JOB_FAILED if job.error else JOB_DONE
         target_dir = self.runs_dir / job.run_id
         target_dir.mkdir(parents=True, exist_ok=True)
         path = target_dir / RESULT_FILENAME
         job.result_path = str(path)  # 先记路径，落盘内容里的 result_path 才不会空
         record = self.view(job)
         payload = record.model_dump(mode="json", by_alias=True)
+        # REQS-0060：按每步执行窗口从帧日志切帧回填（证据是附加物，失败只降级）
+        try:
+            attach_frames(payload, evidence_logs_dir(self.runs_dir))
+        except Exception:  # noqa: BLE001 - 采集失败不许阻断落盘
+            pass
         path.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
+        write_html_report(payload, target_dir)
 
     def job_or_404(self, job_id: str) -> _Job:
         with self._lock:
@@ -3132,6 +3157,26 @@ def create_cases_router(
     def run_result(run_id: str) -> RunRecordView:
         """按 run_id 取历史结果（``<storage_dir>/case_runs/<run_id>/result.json``）。"""
         return service.load_run(run_id)
+
+    @rt.get("/runs/{run_id}/report")
+    def run_report(run_id: str) -> Response:
+        """REQS-0060：本轮自包含证据报告 ``result.html``（脚本落盘时自动生成）。
+
+        旧 run（本功能上线前）没有报告文件：404 如实说明，不现场补造
+        （补造要重放执行窗口，历史帧早已滚出保留期，编不出来）。
+        """
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", run_id or ""):
+            raise HTTPException(status_code=404, detail="run_id 不合法")
+        report_path = service.runs_dir / run_id / REPORT_HTML_FILENAME
+        if not report_path.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail="该 run 没有证据报告：旧 run（功能上线前）或生成失败，重跑一次即有",
+            )
+        return Response(
+            content=report_path.read_text(encoding="utf-8"),
+            media_type="text/html; charset=utf-8",
+        )
 
     return rt
 

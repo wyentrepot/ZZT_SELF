@@ -1097,6 +1097,13 @@
       openReport.hidden = !clean(job.run_id);
       openReport.onclick = function () { loadRun(clean(job.run_id)); };
     }
+    var openEvidence = $("btn-open-evidence");
+    if (openEvidence) {
+      openEvidence.hidden = !clean(job.run_id);
+      openEvidence.onclick = function () {
+        window.open("/api/cases/runs/" + encodeURIComponent(clean(job.run_id)) + "/report", "_blank");
+      };
+    }
     setJobExpanded(false);   // 完成后自动收起为一行；点击该行才展开完整结果
   }
 
@@ -1119,6 +1126,8 @@
     if ($("job-log")) $("job-log").textContent = "";
     var openReport = $("btn-open-report");
     if (openReport) openReport.hidden = true;
+    var openEvidence = $("btn-open-evidence");
+    if (openEvidence) openEvidence.hidden = true;
     setJobClickable(false);
     setJobExpanded(false);   // 运行中只显示单行进度（工位 E）
     setBar(0, "");
