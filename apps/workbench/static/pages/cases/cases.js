@@ -1954,6 +1954,8 @@
         ("case_runs/" + String(run.run_id || "") + "/");
       dir.title = "证据落盘位置";
     }
+    // REQS-0060：结果视图同样内嵌证据报告（有报告文件才展开；旧 run 自动隐藏）
+    showRunEvidenceReport(String(run.run_id || ""));
     var meta = $("res-meta");
     if (meta) {
       var seconds = num(run.duration_seconds) || num(run.duration_s);
@@ -2320,6 +2322,17 @@
         if (src) window.open(src, "_blank");
       };
     }
+    if ($("btn-res-evidence-hide")) {
+      $("btn-res-evidence-hide").onclick = function () {
+        if ($("res-evidence")) $("res-evidence").hidden = true;
+      };
+    }
+    if ($("btn-res-evidence-external")) {
+      $("btn-res-evidence-external").onclick = function () {
+        var frame = $("res-evidence") ? $("res-evidence").querySelector("iframe") : null;
+        if (frame && frame.src && frame.src !== "about:blank") window.open(frame.src, "_blank");
+      };
+    }
     if ($("q")) {
       $("q").oninput = function () {
         S.filters.q = this.value;
@@ -2488,6 +2501,20 @@
     frame.src = "/api/cases/runs/" + encodeURIComponent(runId) + "/report";
     if ($("evidence-runid")) $("evidence-runid").textContent = "run_id：" + runId;
     wrap.hidden = false;
+  }
+
+  function showRunEvidenceReport(runId) {
+    var wrap = $("res-evidence");
+    if (!wrap || !runId) { if (wrap) wrap.hidden = true; return; }
+    var url = "/api/cases/runs/" + encodeURIComponent(runId) + "/report";
+    fetch(url).then(function (resp) {
+      if (!resp.ok) { wrap.hidden = true; return; }
+      var frame = wrap.querySelector("iframe");
+      if (frame) frame.src = url;
+      var hint = $("res-evidence-hint");
+      if (hint) hint.textContent = "run_id：" + runId;
+      wrap.hidden = false;
+    }).catch(function () { wrap.hidden = true; });
   }
 
   // ---------- 启动 ----------
