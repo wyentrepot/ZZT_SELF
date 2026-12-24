@@ -1104,6 +1104,13 @@
         window.open("/api/cases/runs/" + encodeURIComponent(clean(job.run_id)) + "/report", "_blank");
       };
     }
+    // 用户口径（REQS-0060）：跑完要**自动弹出**证据报告，不等用户找按钮。
+    // 新标签页被浏览器拦截时兜底：展开任务面板让「证据报告」按钮可见可点。
+    var evidenceRunId = clean(job.run_id);
+    if (evidenceRunId && String(job.verdict || "").toLowerCase() !== "blocked") {
+      var win = window.open("/api/cases/runs/" + encodeURIComponent(evidenceRunId) + "/report", "_blank");
+      if (!win) setJobExpanded(true);
+    }
     setJobExpanded(false);   // 完成后自动收起为一行；点击该行才展开完整结果
   }
 
