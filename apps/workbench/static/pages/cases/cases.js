@@ -1105,11 +1105,12 @@
       };
     }
     // 用户口径（REQS-0060）：跑完要**自动弹出**证据报告，不等用户找按钮。
-    // 新标签页被浏览器拦截时兜底：展开任务面板让「证据报告」按钮可见可点。
+    // 非用户手势的 window.open 会被浏览器拦截，可靠形态是**内嵌展示**：
+    // 报告直接嵌进任务面板并自动展开；「新标签页」按钮走用户点击不受限。
     var evidenceRunId = clean(job.run_id);
     if (evidenceRunId && String(job.verdict || "").toLowerCase() !== "blocked") {
-      var win = window.open("/api/cases/runs/" + encodeURIComponent(evidenceRunId) + "/report", "_blank");
-      if (!win) setJobExpanded(true);
+      showEvidenceReport(evidenceRunId);
+      setJobExpanded(true);
     }
     setJobExpanded(false);   // 完成后自动收起为一行；点击该行才展开完整结果
   }
@@ -1135,6 +1136,11 @@
     if (openReport) openReport.hidden = true;
     var openEvidence = $("btn-open-evidence");
     if (openEvidence) openEvidence.hidden = true;
+    if ($("job-evidence")) {
+      $("job-evidence").hidden = true;
+      var oldFrame = $("evidence-frame");
+      if (oldFrame) oldFrame.src = "about:blank";
+    }
     setJobClickable(false);
     setJobExpanded(false);   // 运行中只显示单行进度（工位 E）
     setBar(0, "");
@@ -2303,6 +2309,17 @@
 
   // ---------- 事件 ----------
   function bind() {
+    if ($("btn-evidence-hide")) {
+      $("btn-evidence-hide").onclick = function () {
+        if ($("job-evidence")) $("job-evidence").hidden = true;
+      };
+    }
+    if ($("btn-evidence-external")) {
+      $("btn-evidence-external").onclick = function () {
+        var src = $("evidence-frame") ? $("evidence-frame").src : "";
+        if (src) window.open(src, "_blank");
+      };
+    }
     if ($("q")) {
       $("q").oninput = function () {
         S.filters.q = this.value;
@@ -2462,6 +2479,15 @@
         if (event.target === $("suite-modal")) closeSuiteModal();
       };
     }
+  }
+
+  function showEvidenceReport(runId) {
+    var wrap = $("job-evidence");
+    var frame = $("evidence-frame");
+    if (!wrap || !frame) return;
+    frame.src = "/api/cases/runs/" + encodeURIComponent(runId) + "/report";
+    if ($("evidence-runid")) $("evidence-runid").textContent = "run_id：" + runId;
+    wrap.hidden = false;
   }
 
   // ---------- 启动 ----------
