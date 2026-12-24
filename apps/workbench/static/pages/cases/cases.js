@@ -267,7 +267,7 @@
     benchDetailsOpen: null,
     groupBy: "usage",
     sort: "default",
-    filters: { q: "", usage: "", domain: "", scene: "", region: "", protocol: "" },
+    filters: { q: "", tier: "flow", usage: "", domain: "", scene: "", region: "", protocol: "" },
     sel: {},
     lastRun: {},
     resumeJobId: "",
@@ -684,6 +684,8 @@
   }
 
   function matches(item) {
+    if (S.filters.tier === "fragment" && item.tags.indexOf("fragment") < 0) return false;
+    if (S.filters.tier === "flow" && item.tags.indexOf("fragment") >= 0) return false;
     var category = catOf(item);
     var dims = ["usage", "domain", "scene", "region"];
     for (var i = 0; i < dims.length; i += 1) {
@@ -2304,6 +2306,9 @@
     });
     if ($("f-protocol")) {
       $("f-protocol").onchange = function () { S.filters.protocol = this.value; renderList(); };
+    }
+    if ($("f-tier")) {
+      $("f-tier").onchange = function () { S.filters.tier = this.value; renderRail(); renderList(); };
     }
     if ($("f-sort")) {
       $("f-sort").onchange = function () { S.sort = this.value; persist(); renderList(); };

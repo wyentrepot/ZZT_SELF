@@ -384,6 +384,11 @@ table.bk td{color:var(--color-fg-muted)}
     <option value="scene">按业务场景分组</option>
     <option value="region">按省份 / 区域分组</option>
   </select>
+  <select id="f-tier" data-hook="filter-tier" title="零碎用例 = 被流程引用的单步组合件（tag: fragment）">
+    <option value="flow">层级：流程用例</option>
+    <option value="fragment">层级：零碎用例</option>
+    <option value="">层级：全部</option>
+  </select>
   <select id="f-usage" data-hook="filter-usage"><option value="">常用度：全部</option></select>
   <select id="f-domain" data-hook="filter-domain"><option value="">设备域：全部</option></select>
   <select id="f-scene" data-hook="filter-scene"><option value="">场景：全部</option></select>
