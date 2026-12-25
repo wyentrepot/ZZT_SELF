@@ -56,6 +56,13 @@ EXPECTED_ACTIONS = {
     "param.init_01h_f2": "参数初始化",
     "bench.simeter_protocol": "台架协议切换（模拟电表）",
     "sta.meter_protocol": "表口协议态判读",
+    # REQS-0061：分钟采集六块
+    "mclt.meter_frozen_prepare": "电表冻结数据注册",
+    "mclt.task_config": "采集任务配置",
+    "mclt.task_archive": "采集档案关联",
+    "mclt.task_query": "任务位图对账",
+    "mclt.task_delete": "采集任务删除",
+    "mclt.wait_report": "等待分钟采集上报",
 }
 
 #: 块声明目录（只读：用来守「映射不许和声明漂移」）
@@ -102,7 +109,7 @@ def _assert_no_leak(*texts: str) -> None:
 
 
 def test_action_label_covers_all_declared_blocks():
-    assert len(EXPECTED_ACTIONS) == 23
+    assert len(EXPECTED_ACTIONS) == 29
     assert dict(report.BLOCK_ACTIONS) == EXPECTED_ACTIONS
 
     for block_id, expected in EXPECTED_ACTIONS.items():
@@ -699,4 +706,4 @@ def test_public_api_is_exported_from_core_package():
         assert callable(getattr(core, name)), name
 
     assert isinstance(report.BLOCK_ACTIONS, dict)
-    assert len(report.BLOCK_ACTIONS) == 23
+    assert len(report.BLOCK_ACTIONS) == 29  # 0043 定稿 23 + REQS-0061 分钟采集 6

@@ -1,0 +1,33 @@
+{
+ "id": "mclt.task_delete",
+ "title": "11H-F231 删除采集任务（单删 task_no / 全删 all=true→FF；生效由位图查询独立证明）",
+ "needs": [
+  "bench.simcon_online"
+ ],
+ "provides": [],
+ "action": {
+  "afn": "11",
+  "fn": 231,
+  "params": {
+   "task_no": 1,
+   "all": false
+  }
+ },
+ "assert": [
+  {
+   "type": "observation_fields",
+   "fields": [
+    "删除动作",
+    "回显"
+   ],
+   "note": "单删回结果码 1 视同「本来不存在」；是否清干净由 task_query expect_absent 判"
+  }
+ ],
+ "tags": [
+  "mclt"
+ ],
+ "kind": "case",
+ "side_effect": "reversible",
+ "version": 1,
+ "observation_only": true
+}

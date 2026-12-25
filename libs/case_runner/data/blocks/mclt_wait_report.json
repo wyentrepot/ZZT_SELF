@@ -1,0 +1,37 @@
+{
+ "id": "mclt.wait_report",
+ "title": "等 06H-F230 分钟采集上报（最终判据：任务号/表地址/协议/冻结时刻/内嵌 645 应答；窗口上限 180s）",
+ "needs": [
+  "bench.simcon_online"
+ ],
+ "provides": [],
+ "action": {
+  "afn": "06",
+  "fn": 230,
+  "params": {
+   "task_no": 1,
+   "meter_addr": null,
+   "timeout_s": 120
+  }
+ },
+ "assert": [
+  {
+   "type": "observation_fields",
+   "fields": [
+    "任务号",
+    "表地址",
+    "协议",
+    "冻结时刻",
+    "内嵌645应答帧数"
+   ],
+   "note": "超时 detail 给三步首查：时钟闸/任务档案配置/电表冻结数据注册"
+  }
+ ],
+ "tags": [
+  "mclt"
+ ],
+ "kind": "probe",
+ "side_effect": "none",
+ "version": 1,
+ "observation_only": true
+}

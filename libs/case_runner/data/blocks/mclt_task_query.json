@@ -1,0 +1,36 @@
+{
+ "id": "mclt.task_query",
+ "title": "10H-F230 查询任务数量+位图（按 bit 对账；expect_absent 供删后复查）",
+ "needs": [
+  "bench.simcon_online"
+ ],
+ "provides": [],
+ "action": {
+  "afn": "10",
+  "fn": 230,
+  "params": {
+   "task_nos": [
+    1
+   ],
+   "expect_absent": false
+  }
+ },
+ "assert": [
+  {
+   "type": "observation_fields",
+   "fields": [
+    "任务总数",
+    "任务位图",
+    "在位任务"
+   ],
+   "note": "位图口径：任务号 n ↔ bit n（蒸馏卡 141）"
+  }
+ ],
+ "tags": [
+  "mclt"
+ ],
+ "kind": "probe",
+ "side_effect": "none",
+ "version": 1,
+ "observation_only": true
+}

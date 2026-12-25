@@ -311,7 +311,8 @@ def test_ac4_all_block_declarations_carry_metadata_and_fingerprint():
     """AC-4：全部块声明（16 旧 + 0043-F1 新 5 + 0043-H 新 2）kind/side_effect/version
     显式齐备；指纹随内容变化且可复算。"""
     spec_list = loader.load_blocks()
-    assert len(spec_list) == 23, [spec.id for spec in spec_list]
+    # 0043 定稿 23 块 + REQS-0061 分钟采集 6 块
+    assert len(spec_list) == 29, [spec.id for spec in spec_list]
     specs = {spec.id: spec for spec in spec_list}
     fingerprints = {}
     for spec in spec_list:

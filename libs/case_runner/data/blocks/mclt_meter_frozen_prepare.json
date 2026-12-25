@@ -1,0 +1,33 @@
+{
+ "id": "mclt.meter_frozen_prepare",
+ "title": "注册模拟电表分钟冻结数据项（幂等；电压/电流缺省，REQS-0061 实测：不注册 STA 读表全回否认）",
+ "needs": [
+  "bench.simeter_online"
+ ],
+ "provides": [],
+ "action": {
+  "afn": "00",
+  "fn": 1,
+  "params": {
+   "items": null
+  }
+ },
+ "assert": [
+  {
+   "type": "observation_fields",
+   "fields": [
+    "数据项",
+    "写入",
+    "失败"
+   ],
+   "note": "判据在步骤期望：逐项写入成功由调用方判"
+  }
+ ],
+ "tags": [
+  "mclt"
+ ],
+ "kind": "case",
+ "side_effect": "reversible",
+ "version": 1,
+ "observation_only": true
+}

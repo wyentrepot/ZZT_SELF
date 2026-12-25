@@ -1,0 +1,49 @@
+{
+ "id": "mclt_task_archive",
+ "title": "分钟采集档案关联",
+ "description": "零碎：11H-F232 挂表地址到采集任务，判据=回显结果码 0（存储序换算在块内）",
+ "kind": "regression",
+ "category": {
+  "usage": "normal",
+  "domain": "CCO",
+  "scene": "分钟采集",
+  "region": "安徽"
+ },
+ "protocols": [
+  "1376.2",
+  "645"
+ ],
+ "needs": [
+  "bench.simcon_online"
+ ],
+ "asserts": [],
+ "tags": [
+  "mclt",
+  "fragment"
+ ],
+ "plan": [
+  {
+   "id": "s1",
+   "block": "mclt.task_archive",
+   "params": {
+    "task_no": 1,
+    "meter_addr": null
+   },
+   "on_fail": "stop",
+   "expect": [
+    {
+     "op": "eq",
+     "field": "关联结果",
+     "value": "成功"
+    }
+   ]
+  }
+ ],
+ "steps": [
+  {
+   "no": 1,
+   "do": "11H-F232 把表地址挂到任务 1（地址按 CCO 存储序换算，块内完成）",
+   "expect": "回显结果码 0（1=任务不存在 2=档案不在设备表）"
+  }
+ ]
+}

@@ -1,0 +1,51 @@
+{
+ "id": "mclt_task_bitmap",
+ "title": "分钟采集任务位图对账",
+ "description": "零碎：10H-F230 任务数量与位图对账，按 bit 逐位判（蒸馏卡 141 口径）",
+ "kind": "regression",
+ "category": {
+  "usage": "normal",
+  "domain": "CCO",
+  "scene": "分钟采集",
+  "region": "安徽"
+ },
+ "protocols": [
+  "1376.2"
+ ],
+ "needs": [
+  "bench.simcon_online"
+ ],
+ "asserts": [],
+ "tags": [
+  "mclt",
+  "fragment"
+ ],
+ "plan": [
+  {
+   "id": "s1",
+   "block": "mclt.task_query",
+   "params": {
+    "task_nos": [
+     1
+    ]
+   },
+   "on_fail": "stop",
+   "expect": [
+    {
+     "op": "eq",
+     "field": "在位任务",
+     "value": [
+      1
+     ]
+    }
+   ]
+  }
+ ],
+ "steps": [
+  {
+   "no": 1,
+   "do": "10H-F230 查任务数量与位图，按 bit 对账（任务 1 ↔ bit1）",
+   "expect": "任务 1 在位；位图与配置逐位一致"
+  }
+ ]
+}

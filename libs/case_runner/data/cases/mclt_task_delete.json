@@ -1,0 +1,70 @@
+{
+ "id": "mclt_task_delete",
+ "title": "分钟采集任务删除",
+ "description": "零碎：删采集任务后位图复查不在位，删除生效由查询独立证明",
+ "kind": "regression",
+ "category": {
+  "usage": "normal",
+  "domain": "CCO",
+  "scene": "分钟采集",
+  "region": "安徽"
+ },
+ "protocols": [
+  "1376.2"
+ ],
+ "needs": [
+  "bench.simcon_online"
+ ],
+ "asserts": [],
+ "tags": [
+  "mclt",
+  "fragment"
+ ],
+ "plan": [
+  {
+   "id": "s1",
+   "block": "mclt.task_delete",
+   "params": {
+    "task_no": 1
+   },
+   "on_fail": "stop",
+   "expect": [
+    {
+     "op": "eq",
+     "field": "删除动作",
+     "value": "单删任务 1"
+    }
+   ]
+  },
+  {
+   "id": "s2",
+   "block": "mclt.task_query",
+   "params": {
+    "task_nos": [
+     1
+    ],
+    "expect_absent": true
+   },
+   "on_fail": "stop",
+   "expect": [
+    {
+     "op": "eq",
+     "field": "在位任务",
+     "value": []
+    }
+   ]
+  }
+ ],
+ "steps": [
+  {
+   "no": 1,
+   "do": "11H-F231 单删任务 1（任务号+删除标志+数据项清空）",
+   "expect": "回显接受（结果码 0；任务本来不存在回 1 也视同已删）"
+  },
+  {
+   "no": 2,
+   "do": "10H-F230 位图复查，判任务 1 不在位",
+   "expect": "位图清零（bit1=0）；删除生效由查询独立证明"
+  }
+ ]
+}

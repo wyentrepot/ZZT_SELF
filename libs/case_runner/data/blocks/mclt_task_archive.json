@@ -1,0 +1,34 @@
+{
+ "id": "mclt.task_archive",
+ "title": "11H-F232 关联采集档案（地址按 CCO 存储序换算 archive_addr_of；判据=回显结果码 0）",
+ "needs": [
+  "bench.simcon_online"
+ ],
+ "provides": [],
+ "action": {
+  "afn": "11",
+  "fn": 232,
+  "params": {
+   "task_no": 1,
+   "meter_addr": null
+  }
+ },
+ "assert": [
+  {
+   "type": "observation_fields",
+   "fields": [
+    "任务号",
+    "档案地址",
+    "关联结果"
+   ],
+   "note": "2=档案不在设备表（地址字节序/建档前置是首查项）"
+  }
+ ],
+ "tags": [
+  "mclt"
+ ],
+ "kind": "case",
+ "side_effect": "reversible",
+ "version": 1,
+ "observation_only": true
+}

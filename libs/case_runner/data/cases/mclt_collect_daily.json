@@ -1,0 +1,149 @@
+{
+ "id": "mclt_collect_daily",
+ "title": "分钟采集主流程测试",
+ "description": "流程：档案→组网→配任务→挂档案→等分钟采集上报到位→删任务收尾",
+ "kind": "regression",
+ "category": {
+  "usage": "normal",
+  "domain": "CCO",
+  "scene": "分钟采集",
+  "region": "安徽"
+ },
+ "protocols": [
+  "1376.2",
+  "645"
+ ],
+ "needs": [
+  "bench.simcon_online"
+ ],
+ "asserts": [],
+ "tags": [
+  "mclt",
+  "smoke"
+ ],
+ "steps": [
+  {
+   "no": 1,
+   "do": "引用零碎①档案下发与查档（archive_ready）：建档幂等 + 查档确认落地",
+   "expect": "继承零碎①判据：下发确认 + 档案落地由查询独立证明"
+  },
+  {
+   "no": 2,
+   "do": "引用零碎②单表组网判定（nwk_onnet，预算 300s）",
+   "expect": "继承零碎②判据：在网从节点数 ≥ 门槛且观测取全"
+  },
+  {
+   "no": 3,
+   "do": "电表冻结数据注册（幂等）：电压 02010100 / 电流 02020100——寄存器表默认为空，不注册 STA 读冻结数据全回否认、上报永远出不来（REQS-0061 实测）",
+   "expect": "逐项 set_ok；失败即台架配置问题，不是链路结论"
+  },
+  {
+   "no": 4,
+   "do": "全删广播清除（11H-F231 FF/0），清掉上一轮残留任务",
+   "expect": "回显接受；位图清零由后续配置+位图步间接证明"
+  },
+  {
+   "no": 5,
+   "do": "引用零碎③分钟采集任务配置（mclt_task_config：任务 1、协议 645、周期 1 分钟 / 电压+电流）",
+   "expect": "继承零碎③判据：CCO 回显结果码 0"
+  },
+  {
+   "no": 6,
+   "do": "引用零碎④分钟采集档案关联（mclt_task_archive：表地址挂任务 1）",
+   "expect": "继承零碎④判据：回显结果码 0"
+  },
+  {
+   "no": 7,
+   "do": "等最终结果：06H-F230 分钟采集上报到位（窗口 180s，覆盖时钟闸放行 + 一个采集周期 + 绑定时隙）",
+   "expect": "任务号 1 / 表地址与档案一致 / 协议 2 / 冻结时刻为 BCD 有效值 / 内嵌 ≥1 帧 645 应答（电压电流有数，STA 报空数据=电表前置没配好）"
+  },
+  {
+   "no": 8,
+   "do": "引用零碎⑤分钟采集任务删除（mclt_task_delete）",
+   "expect": "继承零碎⑤判据：删除被接受 + 位图复查不在位"
+  }
+ ],
+ "plan": [
+  {
+   "id": "s_ref1",
+   "procedure": "archive_ready",
+   "params": {},
+   "on_fail": "stop",
+   "note": "引用零碎①：档案下发+查档判据单一事实源（REQS-0059）"
+  },
+  {
+   "id": "s_ref2",
+   "procedure": "nwk_onnet",
+   "params": {},
+   "on_fail": "stop",
+   "note": "引用零碎②：组网判定（用户口径：任务档案之后先过组网零碎）"
+  },
+  {
+   "id": "s3",
+   "block": "mclt.meter_frozen_prepare",
+   "params": {},
+   "on_fail": "stop",
+   "expect": [
+    {
+     "op": "complete"
+    }
+   ],
+   "note": "电表冻结数据注册（幂等前置）"
+  },
+  {
+   "id": "s_clean",
+   "block": "mclt.task_delete",
+   "params": {
+    "all": true
+   },
+   "on_fail": "stop",
+   "expect": [
+    {
+     "op": "complete"
+    }
+   ],
+   "note": "全删广播清除（幂等前置）：上一轮残留任务不挡本轮配置"
+  },
+  {
+   "id": "s_ref3",
+   "procedure": "mclt_task_config",
+   "params": {},
+   "on_fail": "stop",
+   "note": "引用零碎③：任务配置（周期 1 分钟压缩等待窗口）"
+  },
+  {
+   "id": "s_ref4",
+   "procedure": "mclt_task_archive",
+   "params": {},
+   "on_fail": "stop",
+   "note": "引用零碎④：档案关联（地址换算在块内）"
+  },
+  {
+   "id": "s6",
+   "block": "mclt.wait_report",
+   "params": {
+    "task_no": 1,
+    "timeout_s": 180
+   },
+   "on_fail": "stop",
+   "expect": [
+    {
+     "op": "eq",
+     "field": "任务号",
+     "value": 1
+    },
+    {
+     "op": "complete"
+    }
+   ],
+   "note": "最终判据：只看 1376.2 上报的 06H-F230"
+  },
+  {
+   "id": "s_ref5",
+   "procedure": "mclt_task_delete",
+   "params": {},
+   "on_fail": "stop",
+   "note": "引用零碎⑤：删任务 + 位图清零确认（收尾不残留）"
+  }
+ ]
+}

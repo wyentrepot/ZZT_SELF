@@ -172,6 +172,23 @@ class SimeterCapability:
                 "protocol_type": jzjc.get("protocol_type"),
                 "jzjc": jzjc, "raw": data}
 
+    def data_set(self, *, di: str, value: str) -> Dict[str, Any]:
+        """``POST /api/simeter/data``：注册/改写寄存器数据项（显示序 DI + 数值）。
+
+        分钟采集用例跑前给模拟电表注册冻结数据项（电压/电流等）——寄存器表默认
+        只有 ``00010000``，不注册则 STA 读冻结数据全回否认（REQS-0061 实测）。
+        新 DI 直接创建；返回 ``{ok, di, now}``（写后回读核对）。
+        """
+        body = {"di": str(di or "").strip(), "value": str(value or "").strip()}
+        if not body["di"] or not body["value"]:
+            return _error("missing_params", "data_set 需要 di 与 value")
+        result = self._request("POST", "/api/simeter/data", body)
+        if not result["ok"]:
+            return result
+        data = result["data"] if isinstance(result["data"], dict) else {}
+        now = (data.get("registers") or {}).get(body["di"]) or data
+        return {"ok": True, "di": body["di"], "now": now, "raw": data}
+
     def set_jzjc(self, *, protocol_type: Optional[int] = None) -> Dict[str, Any]:
         """``POST /api/simeter/jzjc``：更新即装即采配置（本能力面只开 protocol_type）。
 

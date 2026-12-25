@@ -102,6 +102,13 @@ BLOCK_ACTIONS: dict[str, str] = {
     "meter.brain_local": "表端自检",
     "meter.read_698": "抄表（698）",
     "meter.batch_read": "并发抄表",
+    # 分钟采集（0061）
+    "mclt.meter_frozen_prepare": "电表冻结数据注册",
+    "mclt.task_config": "采集任务配置",
+    "mclt.task_archive": "采集档案关联",
+    "mclt.task_query": "任务位图对账",
+    "mclt.task_delete": "采集任务删除",
+    "mclt.wait_report": "等待分钟采集上报",
     # 并发闸门负向观测（0043 F0-4）
     "gate.multi_frame_110": "并发多帧检查",
     "gate.concurrent_109": "并发帧数检查",
@@ -122,6 +129,11 @@ PROCEDURE_ACTIONS: dict[str, str] = {
     "meter_read_single": "单表抄读",
     "meter_read_single_698": "单表抄读（698）",
     "meter_read_batch": "并发抄读",
+    # REQS-0061：分钟采集零碎（真机走查定口径）
+    "mclt_task_config": "采集任务配置",
+    "mclt_task_archive": "采集档案关联",
+    "mclt_task_bitmap": "任务位图对账",
+    "mclt_task_delete": "采集任务删除",
 }
 
 #: 短语里用的**短动作**（长的业务动作带说明括注，放进「组网超时」这种短语里太啰嗦）

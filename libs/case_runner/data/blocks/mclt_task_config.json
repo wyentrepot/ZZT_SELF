@@ -1,0 +1,47 @@
+{
+ "id": "mclt.task_config",
+ "title": "11H-F231 配置分钟采集任务（数据项显示序入参、块内转 645 传输序；判据=回显结果码 0）",
+ "needs": [
+  "bench.simcon_online"
+ ],
+ "provides": [],
+ "action": {
+  "afn": "11",
+  "fn": 231,
+  "params": {
+   "task_no": 1,
+   "action": "enable",
+   "protocol": 2,
+   "cycle_min": 1,
+   "items": [
+    {
+     "di": "02010100",
+     "reply_len": 4
+    },
+    {
+     "di": "02020100",
+     "reply_len": 4
+    }
+   ]
+  }
+ },
+ "assert": [
+  {
+   "type": "observation_fields",
+   "fields": [
+    "任务号",
+    "周期",
+    "协议",
+    "配置结果"
+   ],
+   "note": "回显结果码 0=成功 1=不存在 2=重复 3=协议未知 4=越界"
+  }
+ ],
+ "tags": [
+  "mclt"
+ ],
+ "kind": "case",
+ "side_effect": "reversible",
+ "version": 1,
+ "observation_only": true
+}

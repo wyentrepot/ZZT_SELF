@@ -112,6 +112,8 @@ UI_SINGLE_RUN_CASES = frozenset(
     {
         "sta_reset", "archive_ready", "nwk_join", "archive_absent", "meter_698_smoke",
         "nwk_onnet", "meter_read_single", "meter_read_single_698", "meter_read_batch",
+        # REQS-0061：分钟采集零碎可独立 run 出四态；流程用例引用它们
+        "mclt_task_config", "mclt_task_archive", "mclt_task_bitmap", "mclt_task_delete",
     }
 )
 
@@ -139,6 +141,12 @@ EXPECTED_CASES = frozenset(
         "meter_read_single",
         "meter_read_single_698",
         "meter_read_batch",
+        # REQS-0061 分钟采集：四零碎（单跑清单）+ 主流程（mclt_smoke 方案）
+        "mclt_task_config",
+        "mclt_task_archive",
+        "mclt_task_bitmap",
+        "mclt_task_delete",
+        "mclt_collect_daily",
     }
 )
 
@@ -155,6 +163,8 @@ EXPECTED_SUITES = {
         "gate_multi_frame_6e",
         "gate_concurrent_6d",
     ],
+    # REQS-0061：分钟采集主线（06H-F230 最终判据）
+    "mclt_smoke": ["mclt_collect_daily"],
 }
 
 #: 抄表两条流程用例的 plan 结构（REQS-0059 分层：引用零碎 + 内联绑表；
