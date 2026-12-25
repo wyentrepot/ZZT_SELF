@@ -203,20 +203,35 @@ def test_task_config_wrong_afn_fn_rejected():
 
 
 # --------------------------------------------------------------------------- #
-# ② task_archive：地址换算口径
+# ② task_archive：地址换算口径 + 在网判据（盲测缺口根拦）
 # --------------------------------------------------------------------------- #
 
+def device_table_frame(online_addr_hex: str) -> str:
+    """构造 10H-F2 设备表帧：三条目，指定地址的条目给在网属性（D1 50）。"""
+    entries = bytearray(b"\x00\x03\x00\x03")  # 头（total/条数，本块只扫条目不读头）
+    for addr_hex, attr in (("999968680000", b"\x0f\x10"),
+                           (online_addr_hex, b"\xd1\x50"),
+                           ("129078563412", b"\x0f\x10")):
+        entries += bytes.fromhex(addr_hex) + attr
+    return local_frame(0x10, (0x02, 0x00), bytes(entries))
+
+
 def test_task_archive_converts_to_archive_order():
-    """钉子（坑②）：123456789012 必须以 129078563412 上线（CCO 存储序）。"""
-    cap = FakeSimcon(ok_job(matched_step(local_frame(
-        0x11, (0x80, 0x1C), bytes([1, 0])))))
+    """钉子（坑②）：123456789012 必须以 129078563412 上线（CCO 存储序），
+    且关联回 0 后设备表里该地址条目为在网属性 → 才判 pass。"""
+    cap = FakeSimcon(
+        ok_job(matched_step(local_frame(0x11, (0x80, 0x1C), bytes([1, 0])))),
+        ok_job(matched_step(device_table_frame("123456789012"))),
+    )
     out = mclt.block_task_archive(action_of(0x11, 232, task_no=1,
                                             meter_addr="123456789012"),
                                   ctx=ctx_with(simcon=cap))
-    assert out.state == BLOCK_PASS
+    assert out.state == BLOCK_PASS, out.detail
     sent = cap.calls[0][0]["send"]["params"]
     assert sent["meters"] == ["129078563412"], sent
     assert sent["meters"][0] == archive_addr_of("123456789012")
+    # 在网核对帧确实发出去了（第二个 verify 调用）
+    assert cap.calls[1][0]["send"]["fn"] == 2
 
 
 def test_task_archive_reject_names_root_cause():
@@ -227,6 +242,46 @@ def test_task_archive_reject_names_root_cause():
                                   ctx=ctx_with(simcon=cap))
     assert out.state == BLOCK_FAIL
     assert "设备表" in out.detail
+
+
+def test_task_archive_offline_entry_fails():
+    """盲测缺口钉子：回显结果码 0 但条目是离线属性 → FAIL（不收空确认）。"""
+    cap = FakeSimcon(
+        ok_job(matched_step(local_frame(0x11, (0x80, 0x1C), bytes([1, 0])))),
+        # 设备表里 123456789012 条目给离线属性（模拟「方向错关联到离线条目」）
+        ok_job(matched_step(device_table_frame("000000000000"))),
+    )
+    out = mclt.block_task_archive(action_of(0x11, 232, task_no=1,
+                                            meter_addr="123456789012"),
+                                  ctx=ctx_with(simcon=cap))
+    assert out.state == BLOCK_FAIL, out.detail
+    assert "离线" in out.detail
+    assert "二次换算" in out.detail
+
+
+def test_task_archive_entry_missing_fails():
+    cap = FakeSimcon(
+        ok_job(matched_step(local_frame(0x11, (0x80, 0x1C), bytes([1, 0])))),
+        ok_job(matched_step(device_table_frame("999968680000"))),  # 表里没有目标地址
+    )
+    out = mclt.block_task_archive(action_of(0x11, 232, task_no=1,
+                                            meter_addr="123456789012"),
+                                  ctx=ctx_with(simcon=cap))
+    assert out.state == BLOCK_FAIL
+    assert "找不到条目" in out.detail
+
+
+def test_task_archive_online_undetermined_is_unknown():
+    """核对步不可判定（超时/环境）→ unknown，不当作成功。"""
+    cap = FakeSimcon(
+        ok_job(matched_step(local_frame(0x11, (0x80, 0x1C), bytes([1, 0])))),
+        {"ok": False, "error": "poll_timeout", "detail": "预算用尽"},
+    )
+    out = mclt.block_task_archive(action_of(0x11, 232, task_no=1,
+                                            meter_addr="123456789012"),
+                                  ctx=ctx_with(simcon=cap))
+    assert out.state == BLOCK_UNKNOWN
+    assert "宁可拦下" in out.detail
 
 
 # --------------------------------------------------------------------------- #

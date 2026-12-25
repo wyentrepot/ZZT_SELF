@@ -1,6 +1,6 @@
 {
  "id": "mclt.task_archive",
- "title": "11H-F232 关联采集档案（地址按 CCO 存储序换算 archive_addr_of；判据=回显结果码 0）",
+ "title": "11H-F232 关联采集档案 + 在网判据（地址按 CCO 存储序换算；回显 0 后查设备表，条目非在网属性即 FAIL——盲测缺口根拦）",
  "needs": [
   "bench.simcon_online"
  ],
@@ -18,10 +18,11 @@
    "type": "observation_fields",
    "fields": [
     "任务号",
-    "档案地址",
+    "表地址",
+    "上线字节序",
     "关联结果"
    ],
-   "note": "2=档案不在设备表（地址字节序/建档前置是首查项）"
+   "note": "关联结果取值：成功（在网）/ 成功但设备不在网（FAIL）/ 成功但条目未找到（FAIL）/ 拒绝:<码>"
   }
  ],
  "tags": [
@@ -29,6 +30,6 @@
  ],
  "kind": "case",
  "side_effect": "reversible",
- "version": 1,
+ "version": 2,
  "observation_only": true
 }

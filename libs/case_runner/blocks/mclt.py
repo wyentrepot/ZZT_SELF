@@ -62,17 +62,24 @@ BLOCK_TASK_DELETE = "mclt.task_delete"
 BLOCK_WAIT_REPORT = "mclt.wait_report"
 
 AFN_ROUTE_SET = 0x11      # 11H：路由设置（F231 任务配置 / F232 关联档案）
-AFN_ROUTE_QUERY = 0x10    # 10H：路由查询（F230 任务数量+位图）
+AFN_ROUTE_QUERY = 0x10    # 10H：路由查询（F230 任务数量+位图 / F2 从节点信息）
 AFN_REPORT = 0x06         # 06H：主动上报（F230 分钟采集数据）
 FN_TASK_CFG = 231
 FN_TASK_METER = 232
 FN_TASK_BITMAP = 230
 FN_MCLT_REPORT = 230
+FN_NODE_INFO = 2          # 10H-F2：从节点信息（在网性核对用）
 
 #: 数据单元标识 DT 字段（CCO 实测帧，1376.2 本地面固定值）
 _DT_TASK_CFG = (0x40, 0x1C)
 _DT_TASK_METER = (0x80, 0x1C)
 _DT_TASK_BITMAP = (0x20, 0x1C)
+_DT_NODE_INFO = (0x02, 0x00)
+
+#: 10H-F2 条目属性的「在网」位（REQS-0061 台架实测两轮：在网条目首字节 D1/F1
+#: ——bit7 恒 1、bit5 随运行态波动；仅档案/离线条目 = 0F（bit7=0）。判据只取
+#: bit7，不锁全字节。若口径失效表现为主流程误 FAIL（可见），比静默假通过好）。
+_ATTR_ONLINE_BIT = 0x80
 
 #: 模拟电表冻结数据默认注册项（显示序 DI → 电表脑值；小数位随值）
 DEFAULT_FROZEN_ITEMS = [
@@ -435,6 +442,20 @@ def block_task_config(params: Any, ctx: Any = None) -> BlockResult:
 # ③ mclt.task_archive —— 11H-F232 关联档案（地址换算固化为 CCO 存储序）
 # --------------------------------------------------------------------------- #
 
+def _node_online_state(app: bytes, wire_hex: str) -> Optional[bool]:
+    """10H-F2 应用数据里按下发字节找条目，判在网性。
+
+    条目 = 地址 6B + 属性 2B；属性首字节 == :data:`_ATTR_ONLINE_FIRST` 判在网。
+    找不到条目 → ``None``（关联可能没落地）。地址按 6 字节原样匹配，不会撞
+    反序形态（两者字节串不同；回文地址只有一条、判在同一条上）。
+    """
+    pattern = bytes.fromhex(wire_hex)
+    i = app.find(pattern)
+    if i < 0 or i + 8 > len(app):
+        return None
+    return bool(app[i + 6] & _ATTR_ONLINE_BIT)
+
+
 def block_task_archive(params: Any, ctx: Any = None) -> BlockResult:
     """``mclt.task_archive``：11H-F232 把表地址挂到采集任务，判据 = 回显结果码 0。
 
@@ -481,13 +502,51 @@ def block_task_archive(params: Any, ctx: Any = None) -> BlockResult:
                            observation=Observation(values={}, complete=False,
                                                    reason_code=OBS_INCOMPLETE, detail=detail),
                            detail=detail, evidence_ids=job_ids)
-    values = {"任务号": fields.get("task_no"), "档案地址": archive_addr}
+    values = {"任务号": fields.get("task_no"), "表地址": meter_addr,
+              "上线字节序": "人读直排（%s，编码入参 %s）" % (
+                  bytes.fromhex(meter_addr).hex(" "), archive_addr)}
     if fields.get("result") == 0 and fields.get("task_no") == task_no:
-        detail = "%s：档案 %s 已挂到任务 %d（回显结果码 0；表地址 %s 按存储序换算）" % (
-            BLOCK_TASK_ARCHIVE, archive_addr, task_no, meter_addr)
-        values["关联结果"] = "成功"
-        return BlockResult(state=BLOCK_PASS,
-                           observation=Observation(values=values, complete=True, detail=detail),
+        # 在网判据（盲测缺口根拦，REQS-0061）：F232 回 0 只代表指令被接受，
+        # 关联可能挂到设备表里的离线条目（地址方向错/脏档案条目都是这个表现）。
+        # 查 10H-F2 按下发的线上字节找条目，属性非「关联生成」形态即 FAIL。
+        try:
+            qsteps = _single_step(cap, "设备表核对在网性（%s）" % meter_addr,
+                                  AFN_ROUTE_QUERY, FN_NODE_INFO,
+                                  {"start": 0, "count": 16},
+                                  AFN_ROUTE_QUERY, FN_NODE_INFO, 15.0, job_ids)
+        except _VerifyUndetermined as exc:
+            detail = ("%s：关联回显结果码 0，但设备表核对不可判定（%s）——"
+                      "不当作成功（宁可拦下，不收空确认）") % (BLOCK_TASK_ARCHIVE, exc)
+            values["关联结果"] = "成功但在网未定"
+            return BlockResult(state=BLOCK_UNKNOWN,
+                               observation=Observation(values=values, complete=False,
+                                                       reason_code=OBS_INCOMPLETE,
+                                                       detail=detail),
+                               detail=detail, evidence_ids=job_ids)
+        qstep = qsteps[-1]
+        online = _node_online_state(
+            _app_data_of(_hex_bytes_of(qstep.get("matched")),
+                         AFN_ROUTE_QUERY, _DT_NODE_INFO),
+            meter_addr)
+        if online is True:
+            detail = ("%s：档案 %s 已挂到任务 %d 且设备在网（回显结果码 0 + "
+                      "设备表在网属性命中；表地址 %s）") % (
+                BLOCK_TASK_ARCHIVE, archive_addr, task_no, meter_addr)
+            values["关联结果"] = "成功（在网）"
+            return BlockResult(state=BLOCK_PASS,
+                               observation=Observation(values=values, complete=True,
+                                                       detail=detail),
+                               detail=detail, evidence_ids=job_ids)
+        values["关联结果"] = "成功但设备不在网" if online is False else "成功但条目未找到"
+        detail = ("%s：F232 回 0 但按线上的表地址 %s 在设备表里%s——"
+                  "典型的地址方向/脏档案表现（关联挂到了离线条目，后续采集永远不下发）。"
+                  "首查：①入参是否已是换算后形态（本块只收 645 人读地址，不要二次换算）；"
+                  "②设备表里有没有同值异序的脏条目") % (
+            BLOCK_TASK_ARCHIVE, meter_addr,
+            "命中离线条目" if online is False else "找不到条目")
+        return BlockResult(state=BLOCK_FAIL,
+                           observation=Observation(values=values, complete=True,
+                                                   detail=detail),
                            detail=detail, evidence_ids=job_ids)
     why = {1: "任务不存在", 2: "档案不在设备表（先建档或查地址换算）"}.get(
         fields.get("result"), "结果码 %s" % fields.get("result"))
