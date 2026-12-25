@@ -1248,6 +1248,47 @@ _NO_UNIT_DOWN = {
 }
 
 
+#: 参数白名单（REQS-0061 铁律落地）：表内 Fn 的**顶层键**必须都在表内，多一个键
+#: 直接报错点名，**绝不静默忽略**。历史教训（2026-12-25 台架实测）：11H-F231 传
+#: `period`（正确名是 `cycle_min`）被静默忽略、帧里周期落默认值 0，CCO 回「越界」
+#: 排查绕了几轮——未知参数宁可拦下，不发错帧。表外 Fn 不校验（增量推进不挡别的流）。
+_KNOWN_PARAMS: dict = {
+    (0x11, 231): frozenset({"task_no", "action", "protocol", "cycle_min", "items"}),
+    (0x11, 232): frozenset({"task_no", "meters"}),
+    (0x11, 1): frozenset({"nodes", "action", "addr", "sta", "protocol"}),
+    (0x11, 2): frozenset({"meters", "addr"}),
+    (0x10, 230): frozenset(),
+    (0x10, 231): frozenset({"task_no", "protocol"}),
+    (0x10, 2): frozenset({"start", "count"}),
+}
+
+#: 11H-F231 items[] 内层键（嵌套一层，单独校验）
+_KNOWN_ITEM_KEYS_11F231 = frozenset({"meter_type", "item", "reply_len"})
+
+
+def _reject_unknown_params(afn: int, fn: int, params: dict, direction: str) -> None:
+    """白名单校验（**只管下行**——上行应答键集不同，不归本表）：未知顶层键 /
+    未知 items 内层键 → ValueError 点名合法参数。"""
+    known = _KNOWN_PARAMS.get((afn, fn))
+    if known is None:
+        return
+    unknown = sorted(set(params) - known)
+    if unknown:
+        raise ValueError(
+            "不认识的参数 %s（AFN=0x%02X Fn=%d 合法参数：%s）。"
+            "未知参数会被编码器静默忽略、帧里落默认值——发出去就是一帧错帧，"
+            "所以直接拦下（REQS-0061 实测教训：period vs cycle_min）"
+            % (unknown, afn, fn, "、".join(sorted(known)) or "（无参数）"))
+    if (afn, fn) == (0x11, 231):
+        for i, it in enumerate(params.get("items") or []):
+            if isinstance(it, dict):
+                bad = sorted(set(it) - _KNOWN_ITEM_KEYS_11F231)
+                if bad:
+                    raise ValueError(
+                        "items[%d] 不认识的键 %s（合法：%s）"
+                        % (i, bad, "、".join(sorted(_KNOWN_ITEM_KEYS_11F231))))
+
+
 def _encode_app_data(afn: int, fn: int, params: Optional[dict],
                      direction: str = "down") -> bytes:
     """按 AFN/Fn 把业务参数编码为应用数据单元字节（Q/GDW 10376.2 全量模板）。
@@ -1259,6 +1300,8 @@ def _encode_app_data(afn: int, fn: int, params: Optional[dict],
     多字节 BIN 一律小端（标准备注1）。未覆盖的 (afn, fn) 抛 UnsupportedFn。
     """
     params = params or {}
+    if direction != "up":
+        _reject_unknown_params(afn, fn, params, direction)
     afn = int(afn) & 0xFF
     fn = int(fn)
     up = direction == "up"
