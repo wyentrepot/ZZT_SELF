@@ -3726,7 +3726,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     dp.add_argument("scenario", metavar="SCENARIO",
                     help="场景名：join_meter（组网抄表）/ first_join（首次组网）/ "
-                         "daily（日常抄表）/ bench_only（台架自检），中文别名也认")
+                         "daily（日常抄表）/ mclt（分钟采集）/ bench_only（台架自检），中文别名也认")
     dp.add_argument("--params", default=None, metavar="JSON",
                     help='覆盖入参，如 \'{"meter_addr":"123456789012"}\'；不给就用台架默认值')
     dp.add_argument("--stop-on-fail", action="store_true",
