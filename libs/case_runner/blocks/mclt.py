@@ -733,6 +733,10 @@ def block_wait_report(params: Any, ctx: Any = None) -> BlockResult:
     step = {
         "name": "等待分钟采集上报 06H-F230（任务 %d，窗口 %.0fs）" % (task_no, timeout_s),
         "recv_only": True,
+        # 历史扫描语义（REQS-0061 盲测实测坑）：普通 recv 队列会被响应器/队列竞争
+        # 吃掉帧——2026-12-25 13:53 实测 06-F230 每分钟 4 帧在到、匹配循环却饿死
+        # 180s。rx_history 只读累积、匹配不消费，免疫该竞争；命中后自动应答一次。
+        "expect_history": True,
         "expect": {"afn": AFN_REPORT, "fn": FN_MCLT_REPORT, "dir": "up"},
         "expect_timeout": timeout_s,
     }

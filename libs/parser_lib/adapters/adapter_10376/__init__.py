@@ -1267,26 +1267,28 @@ _KNOWN_ITEM_KEYS_11F231 = frozenset({"meter_type", "item", "reply_len"})
 
 
 def _reject_unknown_params(afn: int, fn: int, params: dict, direction: str) -> None:
-    """白名单校验（**只管下行**——上行应答键集不同，不归本表）：未知顶层键 /
-    未知 items 内层键 → ValueError 点名合法参数。"""
     known = _KNOWN_PARAMS.get((afn, fn))
     if known is None:
         return
+    problems: list = []
     unknown = sorted(set(params) - known)
     if unknown:
-        raise ValueError(
-            "不认识的参数 %s（AFN=0x%02X Fn=%d 合法参数：%s）。"
-            "未知参数会被编码器静默忽略、帧里落默认值——发出去就是一帧错帧，"
-            "所以直接拦下（REQS-0061 实测教训：period vs cycle_min）"
+        problems.append(
+            "不认识的参数 %s（AFN=0x%02X Fn=%d 合法参数：%s）"
             % (unknown, afn, fn, "、".join(sorted(known)) or "（无参数）"))
     if (afn, fn) == (0x11, 231):
         for i, it in enumerate(params.get("items") or []):
             if isinstance(it, dict):
                 bad = sorted(set(it) - _KNOWN_ITEM_KEYS_11F231)
                 if bad:
-                    raise ValueError(
+                    problems.append(
                         "items[%d] 不认识的键 %s（合法：%s）"
                         % (i, bad, "、".join(sorted(_KNOWN_ITEM_KEYS_11F231))))
+    if problems:
+        raise ValueError(
+            "；".join(problems)
+            + "。未知参数会被编码器静默忽略、帧里落默认值——发出去就是一帧错帧，"
+              "所以直接拦下（REQS-0061 实测教训：period vs cycle_min）")
 
 
 def _encode_app_data(afn: int, fn: int, params: Optional[dict],
